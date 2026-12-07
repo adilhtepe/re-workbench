@@ -1,32 +1,73 @@
 """re-workbench MCP server.
 
 Three tiers of tools:
-  * Fast triage (lief + pure Python) — no JVM, instant. Format/arch, sections,
-    imports/exports, strings, firmware signature + entropy scan.
-  * Deep analysis (Ghidra via PyGhidra) — boots one JVM, caches analyzed
-    programs. Function listing, decompilation with context, disassembly, xrefs.
+  * Fast triage (lief + pure Python) — no JVM, instant. Format/arch/hardening,
+    strings, firmware signature + entropy scan, carving, crypto constants.
+  * Deep analysis (Ghidra via PyGhidra) — one JVM, analyzed programs persisted
+    per file hash. Listings, decompilation with context, xrefs, call graph,
+    memory search, and edits (names, prototypes, comments) that are saved.
   * Optional ranking (local decision model) — orders a candidate list by one
-    question. Off by default, works without it, and ordering only: it drops
-    nothing and returns no verdict. See decisions.py.
+    question. Off by default; ordering only. See decisions.py.
 
-The deep tools deliberately expose strings/imports/xrefs SEPARATELY from
-decompilation so the caller can assemble rich context around a function — raw
-pseudo-C alone is a weak signal for naming/understanding.
+Design rules that shape every tool here:
+  * Results are text built for a model to read: TSV for listings, raw pseudo-C
+    for code, compact JSON for records. FastMCP's default (indent=2 JSON plus a
+    duplicate structuredContent copy) costs roughly 2-5x the tokens.
+  * Every listing is paged and reports its total, so nothing is silently cut.
+  * Tool bodies run on worker threads; the event loop stays free, so a long
+    analysis never stalls the protocol.
+  * Nothing but JSON-RPC reaches the real stdout (see main()).
 """
 
 from __future__ import annotations
 
+import atexit
+import functools
+import hashlib
+import inspect
 import json
 import math
+import os
 import re
+import sys
+from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
 
+import anyio
 from mcp.server.fastmcp import FastMCP
+from mcp.types import ToolAnnotations
 
-from . import decisions, firmware, ghidra_session
+from . import __version__, decisions, firmware, ghidra_session
 
-mcp = FastMCP("re-workbench")
+INSTRUCTIONS = """\
+Reverse-engineering workbench: binary triage, firmware unpacking, Ghidra \
+decompilation. Work cheapest-first; every step narrows the next.
+
+1. triage(path) — instant: format, arch, hardening, hashes, imports grouped by \
+capability. If it is not an executable: scan_firmware(path), then carve(path, \
+offset) on the hits.
+2. list_strings(path, kind="interesting") or pattern=<regex> — never dump all \
+strings. find_crypto(path) names the algorithms linked in.
+3. analyze(path) — boots Ghidra and auto-analyzes (first time: 10 s to minutes; \
+later sessions reopen the saved analysis in seconds). If it answers \
+"analyzing", call it again to keep waiting.
+4. Pick targets with list_functions(sort="xrefs"|"size"), list_imports, \
+search_strings (string -> the functions that use it), xrefs, callgraph.
+5. decompile only the few functions that matter; it returns callers, callees \
+and referenced strings with the code.
+6. Record what you learn with rename_function / rename_variable / \
+set_prototype / set_comment: later decompilations read in your names, and the \
+edits are saved for future sessions.
+
+Conventions: `path` is an absolute path to the file. Addresses are hex \
+(0x401000 or 00401000); a function argument takes a name or an address. \
+Listings are tab-separated with a first line that reports the total and the \
+next offset. Tier-1 tools (triage, list_strings, scan_firmware, carve, \
+find_crypto, hexdump) need no Ghidra.\
+"""
+
+mcp = FastMCP("re-workbench", instructions=INSTRUCTIONS)
 
 #: What replaces a non-finite float on its way out. The decision client already
 #: refuses NaN/Infinity as a score, but one is cheap to produce elsewhere (a
@@ -52,9 +93,14 @@ def _strict(obj: Any) -> Any:
 
 
 def _j(obj: Any) -> str:
-    # allow_nan=False turns a missed non-finite value into a loud error here
-    # rather than into a quietly unparseable tool result at the client.
-    return json.dumps(_strict(obj), indent=2, default=str, allow_nan=False)
+    # Compact separators: the reader is a model, and indent=2 costs about a
+    # third more tokens for the same data. allow_nan=False turns a missed
+    # non-finite value into a loud error here rather than into a quietly
+    # unparseable tool result at the client.
+    return json.dumps(
+        _strict(obj), separators=(",", ":"), default=str, allow_nan=False,
+        ensure_ascii=False,
+    )
 
 
 def _score_sort_key(candidate: dict[str, Any]) -> tuple[bool, float, int]:
@@ -103,367 +149,1213 @@ def _apply_ranks(
 
 # --------------------------------------------------------------------------
 # Tier 1 — fast triage (no JVM)
+
+
+def _clip(text: str, width: int) -> str:
+    text = text.replace("\t", "\\t").replace("\n", "\\n").replace("\r", "\\r")
+    return text if len(text) <= width else text[: width - 1] + "…"
+
+
+def _table(head: str, columns: list[str], rows: list[tuple]) -> str:
+    """A TSV listing: one summary line, one header line, one line per row."""
+    lines = ["# " + head, "\t".join(columns)]
+    lines.extend("\t".join(str(c) for c in row) for row in rows)
+    return "\n".join(lines)
+
+
+def _page(total: int, offset: int, shown: int, noun: str) -> str:
+    if total == 0:
+        return f"0 {noun}"
+    if shown == 0:
+        return f"0 of {total} {noun} (offset {offset} is past the end)"
+    text = f"{noun} {offset + 1}-{offset + shown} of {total}"
+    if offset + shown < total:
+        text += f"; more: offset={offset + shown}"
+    return text
+
+
+def _safe(fn, *args, **kwargs) -> str:
+    """Run a tool body; turn any failure into a message the caller can act on."""
+    try:
+        return fn(*args, **kwargs)
+    except ghidra_session.AnalysisPending as e:
+        return _j({"status": "analyzing", "message": str(e)})
+    except FileNotFoundError as e:
+        return _j({"error": str(e), "hint": "pass an absolute path to an existing file"})
+    except Exception as e:  # a tool must never take the transport down
+        return _j({"error": f"{type(e).__name__}: {e}"})
+
+
+def tool(title: str, *, read_only: bool = True, idempotent: bool = True):
+    """Register a synchronous tool body as an MCP tool.
+
+    The body runs on a worker thread (a sync tool would otherwise block the
+    event loop for the whole of a Ghidra analysis), returns plain text with no
+    duplicated structuredContent, and carries the annotations a host uses to
+    decide what may run without a prompt or in parallel. The undecorated
+    function stays importable and callable for tests.
+    """
+
+    def register(fn):
+        @functools.wraps(fn)
+        async def runner(*args, **kwargs):
+            return await anyio.to_thread.run_sync(
+                functools.partial(_safe, fn, *args, **kwargs)
+            )
+
+        mcp.add_tool(
+            runner,
+            name=fn.__name__,
+            title=title,
+            description=inspect.cleandoc(fn.__doc__ or ""),
+            annotations=ToolAnnotations(
+                title=title,
+                readOnlyHint=read_only,
+                destructiveHint=False,
+                idempotentHint=idempotent,
+                openWorldHint=False,
+            ),
+            structured_output=False,
+        )
+        return fn
+
+    return register
+
+
+def _existing(path: str) -> str:
+    p = Path(path).expanduser().resolve()
+    if not p.is_file():
+        raise FileNotFoundError(f"file not found: {p}")
+    return str(p)
+
+
+# --------------------------------------------------------------------------
+# Tier 1 — fast triage (no JVM)
 # --------------------------------------------------------------------------
 
+#: Import-name patterns -> what their presence implies. Applied to the import
+#: table so triage answers "what can this binary do" without listing 400 names.
+_CAPABILITIES: list[tuple[str, str]] = [
+    ("network", r"^(socket|connect|bind|listen|accept4?|recv(from|msg)?|send(to|msg)?|getaddrinfo|gethostbyname.*|inet_.*|WSA.*|Internet(Open|Connect|Read|Write).*|Http(Send|Open|Query).*|WinHttp.*|URLDownload.*|curl_.*|SSL_(connect|read|write|accept|new)|BIO_new_(connect|socket)|DnsQuery.*)$"),
+    ("crypto", r"^(Crypt[A-Z].*|BCrypt.*|NCrypt.*|EVP_(Encrypt|Decrypt|Digest|Cipher|PKEY_(en|de)crypt|Sign|Verify).*|AES_.*|DES_.*|RSA_.*|SHA\d*_.*|MD5_?.*|HMAC.*|RAND_bytes|mbedtls_.*|wc_.*|gcry_.*|crypto_(box|secretbox|sign|aead).*)$"),
+    ("process", r"^(CreateProcess.*|ShellExecute.*|WinExec|system|popen|exec[lv]p?e?|fork|vfork|posix_spawnp?|CreateThread|pthread_create|TerminateProcess|OpenProcess)$"),
+    ("injection", r"^(VirtualAllocEx|VirtualProtect(Ex)?|WriteProcessMemory|ReadProcessMemory|CreateRemoteThread(Ex)?|(Nt|Zw)UnmapViewOfSection|QueueUserAPC|SetWindowsHookEx.*|SetThreadContext|ptrace|mprotect|process_vm_writev)$"),
+    ("persistence", r"^(Reg(Set|Create)(Key|Value).*|CreateService.*|StartService.*|OpenSCManager.*|SHGetSpecialFolder.*|SHGetFolderPath.*)$"),
+    ("anti-debug", r"^(IsDebuggerPresent|CheckRemoteDebuggerPresent|NtQueryInformationProcess|OutputDebugString.*|NtSetInformationThread|ptrace)$"),
+    ("dynamic-loading", r"^(LoadLibrary.*|GetProcAddress|LdrLoadDll|dlopen|dlsym|dlvsym)$"),
+    ("filesystem", r"^(CreateFile.*|WriteFile|ReadFile|DeleteFile.*|CopyFile.*|MoveFile.*|FindFirstFile.*|fopen(64)?|open(at)?(64)?|unlink(at)?|remove|rename|opendir|readdir(64)?|mmap(64)?)$"),
+    ("unsafe-libc", r"^(strcpy|strcat|sprintf|vsprintf|gets|scanf|sscanf|stpcpy)$"),
+    ("privilege", r"^(AdjustTokenPrivileges|OpenProcessToken|LookupPrivilegeValue.*|ImpersonateLoggedOnUser|setuid|setgid|setreuid|setresuid|capset|chroot)$"),
+    ("input-capture", r"^(GetAsyncKeyState|GetKeyState|GetForegroundWindow|GetClipboardData|BitBlt|SetWindowsHookEx.*)$"),
+]
 
-@mcp.tool()
-def triage(path: str) -> str:
-    """Fast static triage of a binary WITHOUT booting Ghidra. Returns file
-    format (PE/ELF/Mach-O), architecture, bitness, endianness, entry point,
-    sections with sizes and entropy, and libraries/imports. Use this FIRST on
-    any unknown file — it is instant and tells you what you are dealing with."""
-    import lief
 
-    p = str(Path(path).resolve())
-    if not Path(p).exists():
-        return _j({"error": f"file not found: {p}"})
-    b = lief.parse(p)
-    if b is None:
-        raw = Path(p).read_bytes()
-        return _j(
-            {
-                "path": p,
-                "format": "unknown/raw",
-                "size": len(raw),
-                "hint": "Not a recognized executable. If this is a firmware "
-                "image, use scan_firmware.",
-            }
-        )
+def _capabilities(names: list[str]) -> dict[str, list[str]]:
+    out: dict[str, list[str]] = {}
+    for cap, pattern in _CAPABILITIES:
+        rx = re.compile(pattern)
+        hits = sorted({n for n in names if rx.search(n)})
+        if hits:
+            out[cap] = hits[:12] + ([f"(+{len(hits) - 12} more)"] if len(hits) > 12 else [])
+    return out
 
-    fmt = str(b.format).split(".")[-1]
-    hdr = b.header
-    out: dict[str, Any] = {
-        "path": p,
-        "format": fmt,
-        "size": Path(p).stat().st_size,
-    }
-    try:
-        out["architecture"] = str(b.abstract.header.architecture).split(".")[-1]
-    except Exception:
+
+def _file_hashes(path: str) -> dict[str, str]:
+    md5, sha1, sha256 = hashlib.md5(), hashlib.sha1(), hashlib.sha256()
+    with open(path, "rb") as fh:
+        for chunk in iter(lambda: fh.read(1 << 20), b""):
+            md5.update(chunk)
+            sha1.update(chunk)
+            sha256.update(chunk)
+    return {"md5": md5.hexdigest(), "sha1": sha1.hexdigest(), "sha256": sha256.hexdigest()}
+
+
+def _enum(value: Any) -> str:
+    return str(value).split(".")[-1]
+
+
+def _hardening(lief, b, fmt: str, imports: list[str]) -> dict[str, Any]:
+    """Exploit mitigations, each probed separately so one lief API change
+    costs one field rather than the whole block."""
+    out: dict[str, Any] = {}
+
+    def probe(key: str, fn) -> None:
         try:
-            out["architecture"] = str(hdr.machine).split(".")[-1]
+            out[key] = fn()
         except Exception:
             pass
+
+    probe("nx", lambda: bool(b.has_nx))
+    probe("pie", lambda: bool(b.is_pie))
+    if fmt == "ELF":
+        out["stack_canary"] = any(n.startswith("__stack_chk") for n in imports)
+        out["fortify"] = any(n.endswith("_chk") and not n.startswith("__stack") for n in imports)
+
+        def relro() -> str:
+            types = {_enum(s.type) for s in b.segments}
+            if "GNU_RELRO" not in types:
+                return "none"
+            tags = set()
+            for e in b.dynamic_entries:
+                tags.add(_enum(e.tag))
+                if _enum(e.tag) in ("FLAGS", "FLAGS_1"):
+                    tags.add(str(e))
+            now = "BIND_NOW" in tags or any("NOW" in t for t in tags)
+            return "full" if now else "partial"
+
+        probe("relro", relro)
+        probe("stripped", lambda: not any(_enum(s.type) == "SYMTAB" for s in b.sections))
+        probe("interpreter", lambda: b.interpreter or None)
+    elif fmt == "PE":
+        try:
+            flags = int(b.optional_header.dll_characteristics)
+            out["aslr"] = bool(flags & 0x0040)
+            out["high_entropy_va"] = bool(flags & 0x0020)
+            out["nx"] = bool(flags & 0x0100)
+            out["cfg"] = bool(flags & 0x4000)
+        except Exception:
+            pass
+        probe("signed", lambda: bool(b.has_signatures))
+        probe("imphash", lambda: lief.PE.get_imphash(b))
+        probe("timestamp", lambda: int(b.header.time_date_stamps))
+        probe("subsystem", lambda: _enum(b.optional_header.subsystem))
+        probe("overlay_bytes", lambda: len(b.overlay))
+    return out
+
+
+@tool("Triage a binary")
+def triage(path: str, all_imports: bool = False) -> str:
+    """Fast static triage of an executable WITHOUT Ghidra — run this first on
+    any unknown file. Returns format (PE/ELF/Mach-O), architecture, entry
+    point, hashes (md5/sha1/sha256, imphash for PE), sections with entropy,
+    exploit mitigations (NX, PIE/ASLR, RELRO, canary, CFG, signature), packer
+    indicators, linked libraries, and the import table grouped by capability
+    (network, crypto, process, injection, persistence, anti-debug, ...).
+    all_imports=True adds the complete import list. For a file that is not an
+    executable (firmware image, raw blob) it says so: use scan_firmware."""
+    import lief
+
+    p = _existing(path)
+    size = Path(p).stat().st_size
+    out: dict[str, Any] = {"path": p, "size": size, **_file_hashes(p)}
+    b = lief.parse(p)
+    if b is None:
+        out["format"] = "unknown/raw"
+        out["hint"] = (
+            "Not a recognized executable. For a firmware image or blob use "
+            "scan_firmware(path); to load raw code in Ghidra pass language= "
+            "and base_address= to analyze."
+        )
+        return _j(out)
+
+    fmt = _enum(b.format)
+    out["format"] = fmt
+    for key, getter in (
+        ("architecture", lambda: _enum(b.abstract.header.architecture)),
+        ("bits", lambda: 64 if b.abstract.header.is_64 else 32),
+        ("endianness", lambda: _enum(b.abstract.header.endianness).lower()),
+        ("file_type", lambda: _enum(b.header.file_type)),
+        ("entrypoint", lambda: hex(b.entrypoint)),
+        ("image_base", lambda: hex(b.imagebase)),
+    ):
+        try:
+            out[key] = getter()
+        except Exception:
+            pass
+
+    sections = []
     try:
-        out["entrypoint"] = hex(b.entrypoint)
+        for s in b.sections:
+            if not s.size:
+                continue
+            sections.append(
+                {"name": s.name, "size": s.size, "vaddr": hex(s.virtual_address),
+                 "entropy": round(getattr(s, "entropy", 0.0), 2)}
+            )
+    except Exception:
+        pass
+    out["sections"] = sections
+
+    imports: list[str] = []
+    try:
+        imports = [str(f.name) for f in b.imported_functions if f.name]
+    except Exception:
+        pass
+    exports = 0
+    try:
+        exports = sum(1 for _ in b.exported_functions)
     except Exception:
         pass
     try:
-        out["sections"] = [
-            {
-                "name": s.name,
-                "size": s.size,
-                "vaddr": hex(s.virtual_address),
-                "entropy": round(getattr(s, "entropy", 0.0), 3),
-            }
-            for s in b.sections
-        ]
+        out["libraries"] = [str(x) for x in b.libraries]
     except Exception:
         pass
-    try:
-        out["libraries"] = list(b.libraries)
-    except Exception:
-        pass
-    try:
-        out["imported_functions"] = [
-            f.name for f in b.imported_functions
-        ][:400]
-    except Exception:
-        pass
+    out["import_count"] = len(imports)
+    out["export_count"] = exports
+    out["capabilities"] = _capabilities(imports)
+    if all_imports:
+        out["imports"] = sorted(set(imports))
+    out["hardening"] = _hardening(lief, b, fmt, imports)
+
+    packer = []
+    names = {s["name"] for s in sections}
+    known = {"UPX0": "UPX", "UPX1": "UPX", ".aspack": "ASPack", ".themida": "Themida",
+             ".vmp0": "VMProtect", ".vmp1": "VMProtect", ".MPRESS1": "MPRESS",
+             ".petite": "Petite", ".enigma1": "Enigma"}
+    packer += sorted({v for k, v in known.items() if k in names})
+    hot = [s["name"] for s in sections if s["entropy"] >= 7.2 and s["size"] >= 4096]
+    if hot:
+        packer.append("high-entropy sections: " + ", ".join(hot[:6]))
+    if fmt in ("PE", "ELF") and 0 < len(imports) <= 8 and size > 65536:
+        packer.append(f"only {len(imports)} imports for a {size}-byte file")
+    if packer:
+        out["packer_indicators"] = packer
+        out["packer_note"] = (
+            "Likely packed or encrypted: the import table and strings describe "
+            "the unpacking stub, not the payload. Unpack before decompiling."
+        )
     return _j(out)
 
 
-@mcp.tool()
+@tool("List strings in a file")
 def list_strings(
-    path: str, min_len: int = 5, encoding: str = "both", limit: int = 2000
+    path: str,
+    pattern: str = "",
+    kind: str = "",
+    min_len: int = 5,
+    encoding: str = "both",
+    offset: int = 0,
+    limit: int = 200,
 ) -> str:
-    """Extract printable strings (ASCII and/or UTF-16LE) with file offsets.
-    encoding is 'ascii', 'utf16le', or 'both'. Essential for firmware/IoT secret
-    hunting — look for URLs, IPs, keys, passwords, config paths, version banners."""
-    return _j(firmware.extract_strings(path, min_len, encoding, limit))
+    """Printable strings (ASCII and UTF-16LE) with their file offsets, for any
+    file — binary or firmware image, no Ghidra needed. Filter instead of
+    dumping: `pattern` is a regex (e.g. "https?://", "(?i)passw"), `kind`
+    keeps only one class: interesting (any class below), url, ipv4, host,
+    credential, key_material, unix_path, windows_path, command, config_key,
+    format_string. Returns tab-separated `offset enc string` rows (enc a=ASCII,
+    w=UTF-16) and the total; page with `offset`. To learn which function uses a
+    string, use search_strings after analyze."""
+    p = _existing(path)
+    try:
+        if pattern:
+            re.compile(pattern)
+    except re.error as e:
+        return _j({"error": f"bad pattern {pattern!r}: {e}"})
+    limit = max(1, min(int(limit), 2000))
+    classes = [name for name, _ in decisions.DEFAULT_STRING_PATTERNS]
+    if kind and kind != "interesting" and kind not in classes:
+        return _j({"error": f"unknown kind {kind!r}", "kinds": ["interesting"] + classes})
+
+    data = firmware.extract_strings(
+        p, min_len=min_len, encoding=encoding, limit=10**9, pattern=pattern
+    )
+    strings = data["strings"]
+    if kind:
+        kept = []
+        for s in strings:
+            found = decisions.classify_string(s["s"])
+            if (kind == "interesting" and found) or kind in found:
+                kept.append({**s, "classes": found})
+        strings = kept
+    total = len(strings)
+    page = strings[max(0, offset) : max(0, offset) + limit]
+    cols = ["offset", "enc", "string"] + (["classes"] if kind else [])
+    rows = []
+    for s in page:
+        row = [hex(s["offset"]), "a" if s["enc"] == "ascii" else "w", _clip(s["s"], 240)]
+        if kind:
+            row.append(",".join(s["classes"]))
+        rows.append(tuple(row))
+    return _table(_page(total, max(0, offset), len(page), "strings"), cols, rows)
 
 
-@mcp.tool()
+@tool("Scan a firmware image")
 def scan_firmware(path: str) -> str:
-    """Scan a firmware image or raw blob for embedded filesystems and payloads
-    (squashfs, jffs2, cramfs, ubifs, cpio, gzip/xz/lzma, uImage, device trees,
-    PEM keys/certs) by magic signature, plus a windowed entropy map to locate
-    compressed/encrypted regions. Reports offsets to carve from. Pure Python —
-    no binwalk needed."""
-    return _j(firmware.scan(path))
+    """Map a firmware image, flash dump or unknown blob without binwalk:
+    validated signatures for filesystems (squashfs, jffs2, cramfs, ubi, ext,
+    romfs), boot images (uImage with decoded header, device tree, TRX, Android
+    boot, kernel/U-Boot banners), compressed streams (gzip, xz, lzma, bzip2,
+    zlib, zstd, lz4), archives, embedded ELF/PE and PEM keys — each with its
+    offset and, where the header carries it, its size. Also an entropy map
+    (merged high-entropy regions, a 32-slice profile) and a verdict on whether
+    the image is plaintext, compressed or encrypted. Follow with carve()."""
+    return _j(firmware.scan(_existing(path)))
+
+
+@tool("Carve and decompress a region", read_only=False)
+def carve(
+    path: str, offset: str, size: int = 0, out_dir: str = "", decompress: bool = True
+) -> str:
+    """Cut the object at `offset` (hex like 0x1a0000, or decimal) out of a
+    file and write it to disk. size=0 uses the object's own header size when
+    known (squashfs, cramfs, ext, uImage, device tree, TRX), else carves to end
+    of file. gzip/xz/lzma/bzip2/zlib streams are also decompressed in-process
+    and the result identified (`looks_like`). For filesystems it returns the
+    exact extraction command for whichever tool is installed (unsquashfs,
+    jefferson, 7z, unblob, binwalk). Files go to `<input>.extracted/` next to
+    the input unless out_dir is given. Returns paths, sizes and sha256."""
+    try:
+        off = int(str(offset), 0)
+    except ValueError:
+        return _j({"error": f"bad offset {offset!r}: use hex (0x1a0000) or decimal"})
+    return _j(firmware.carve(_existing(path), off, int(size), out_dir, decompress))
+
+
+@tool("Find cryptographic constants")
+def find_crypto(path: str) -> str:
+    """Locate well-known cryptographic constants in any file by byte
+    signature, both endiannesses: AES S-boxes and T-tables, SHA-1/256/512,
+    MD5, SM3/SM4, DES, Blowfish, ChaCha/Salsa20 sigma, CRC-32 tables,
+    Base64/Base32 alphabets, bcrypt, P-256. Returns the algorithms present and
+    file offsets. Tells you which algorithms are linked in before you
+    decompile anything; follow an offset with xrefs to find the code using it."""
+    p = _existing(path)
+    result = firmware.find_crypto(p)
+    ranges = _section_ranges(p)
+    if ranges:
+        for hit in result["hits"]:
+            secs = {_section_at(int(o, 16), ranges) for o in hit["offsets"]}
+            secs.discard(None)
+            if secs:
+                hit["sections"] = sorted(secs)
+    return _j(result)
+
+
+@tool("Hex dump of a file region")
+def hexdump(path: str, offset: str = "0", length: int = 256) -> str:
+    """Hex + ASCII dump of `length` bytes (max 4096) at a FILE offset (hex or
+    decimal) of any file, with the format detected at that offset if one is
+    recognized. Use it to inspect a header, a signature hit from scan_firmware,
+    or a string's surroundings. For bytes at a virtual ADDRESS of an analyzed
+    program use read_memory."""
+    try:
+        off = int(str(offset), 0)
+    except ValueError:
+        return _j({"error": f"bad offset {offset!r}: use hex (0x200) or decimal"})
+    d = firmware.hexdump(_existing(path), off, length)
+    head = f"# {d['length']} bytes at {off:#x} of {d['file_size']}"
+    if d.get("detected"):
+        head += " — detected: " + _j(d["detected"])
+    return head + "\n" + d["hexdump"]
 
 
 # --------------------------------------------------------------------------
 # Tier 2 — deep analysis (Ghidra / PyGhidra)
 # --------------------------------------------------------------------------
 
+_ADDRESS_RE = re.compile(r"^(?:0x)?[0-9a-fA-F]{4,16}$")
+
 
 def _program(path: str):
-    flat = ghidra_session.get_program(path)
-    return flat, flat.getCurrentProgram()
+    """(FlatProgramAPI, Program) for an analyzed file. Used by the ranking tier."""
+    sess = ghidra_session.get_session(path)
+    return sess.flat, sess.program
 
 
-@mcp.tool()
-def analyze(path: str) -> str:
-    """Load a binary into Ghidra and run full auto-analysis (boots the JVM on
-    first call, ~5-10s; the program is then cached for instant follow-up
-    queries). Returns Ghidra's view: language/compiler, image base, and function
-    count. Run this before decompile/list_functions/xrefs on a given file."""
+@contextmanager
+def _ghidra(path: str):
+    """An analyzed session, held under its lock for the duration of a query."""
+    sess = ghidra_session.get_session(path)
+    with sess.lock:
+        yield sess
+
+
+@contextmanager
+def _transaction(sess, what: str):
+    tx = sess.program.startTransaction(f"re-workbench {what}")
+    ok = False
     try:
-        flat, prog = _program(path)
-    except Exception as e:
-        return _j({"error": str(e)})
-    fm = prog.getFunctionManager()
-    return _j(
-        {
-            "path": str(Path(path).resolve()),
-            "language": str(prog.getLanguageID()),
-            "compiler": str(prog.getCompilerSpec().getCompilerSpecID()),
-            "image_base": str(prog.getImageBase()),
-            "function_count": fm.getFunctionCount(),
-            "status": "analyzed and cached",
-        }
-    )
+        yield
+        ok = True
+    finally:
+        sess.program.endTransaction(tx, ok)
 
 
-@mcp.tool()
-def list_functions(
-    path: str, name_filter: str = "", min_size: int = 0, limit: int = 500
-) -> str:
-    """List functions Ghidra found: name, entry address, size. name_filter is a
-    case-insensitive substring; min_size (in bytes) skips tiny thunks/stubs so
-    you can focus on functions with real logic. Use this to pick targets before
-    decompiling."""
+def _commit(sess, what: str, result: dict[str, Any]) -> str:
+    """After an edit: drop caches, save to the project, report honestly."""
+    sess.invalidate()
+    err = ghidra_session.save(sess, what)
+    result["saved"] = err is None
+    if err:
+        result["save_error"] = err
+    return _j(result)
+
+
+def _addr(prog, text: str):
+    """Parse a hex address ('0x401000', '00401000', 'ram:00401000') or None."""
+    t = str(text).strip()
+    if not t:
+        return None
     try:
-        _, prog = _program(path)
-    except Exception as e:
-        return _j({"error": str(e)})
-    fm = prog.getFunctionManager()
-    nf = name_filter.lower()
-    funcs = []
-    for f in fm.getFunctions(True):
-        body = f.getBody()
-        size = body.getNumAddresses() if body else 0
-        if size < min_size:
-            continue
-        name = f.getName()
-        if nf and nf not in name.lower():
-            continue
-        funcs.append(
-            {
-                "name": name,
-                "entry": str(f.getEntryPoint()),
-                "size": size,
-                "is_thunk": f.isThunk(),
-                "is_external": f.isExternal(),
-            }
-        )
-        if len(funcs) >= limit:
-            break
-    return _j({"count": len(funcs), "functions": funcs})
+        return prog.getAddressFactory().getAddress(t)
+    except Exception:
+        return None
 
 
 def _find_function(prog, flat, target: str):
-    """Resolve target by name, or by address (hex like 0x401000)."""
+    """Resolve a function by address (containing it) or by name.
+
+    Name lookup goes through the symbol table index instead of scanning every
+    function, and accepts a namespaced name ('Class::method')."""
     fm = prog.getFunctionManager()
-    t = target.strip()
-    if t.lower().startswith("0x") or t.isdigit():
-        try:
-            addr = flat.toAddr(int(t, 16) if t.lower().startswith("0x") else int(t))
+    t = str(target).strip()
+    if _ADDRESS_RE.match(t):
+        addr = _addr(prog, t)
+        if addr is not None:
             f = fm.getFunctionContaining(addr)
-            if f:
+            if f is not None:
                 return f
-        except Exception:
-            pass
-    for f in fm.getFunctions(True):
-        if f.getName() == t:
-            return f
+    leaf = t.split("::")[-1]
+    try:
+        candidates = []
+        for sym in prog.getSymbolTable().getSymbols(leaf):
+            f = fm.getFunctionAt(sym.getAddress())
+            if f is not None:
+                candidates.append(f)
+        for f in candidates:
+            if "::" not in t or str(f.getName(True)) == t:
+                return f
+    except Exception:
+        pass
     tl = t.lower()
     for f in fm.getFunctions(True):
-        if f.getName().lower() == tl:
+        if str(f.getName()).lower() == tl:
             return f
     return None
 
 
-@mcp.tool()
+def _need_function(sess, target: str):
+    f = _find_function(sess.program, sess.flat, target)
+    if f is None:
+        raise LookupError(
+            f"function not found: {target!r}. Use a name from list_functions "
+            "or a hex address inside the function."
+        )
+    return f
+
+
+def _function_table(sess) -> list[tuple[int, str, str, int, int, bool]]:
+    """(offset, entry, name, size, xrefs, is_thunk) for every function, built
+    once per session: listing, sorting and paging then cost no JVM calls."""
+    if sess.func_table is None:
+        prog = sess.program
+        rm = prog.getReferenceManager()
+        rows = []
+        for f in prog.getFunctionManager().getFunctions(True):
+            entry = f.getEntryPoint()
+            body = f.getBody()
+            rows.append(
+                (int(entry.getOffset()), str(entry), str(f.getName()),
+                 int(body.getNumAddresses()) if body else 0,
+                 int(rm.getReferenceCountTo(entry)), bool(f.isThunk()))
+            )
+        sess.func_table = rows
+    return sess.func_table
+
+
+def _string_table(sess) -> list[tuple[str, str, int]]:
+    """(address, text, xref count) for every string Ghidra defined."""
+    if sess.string_table is None:
+        prog = sess.program
+        rm = prog.getReferenceManager()
+        rows = []
+        try:
+            from ghidra.program.util import DefinedDataIterator
+
+            items = DefinedDataIterator.definedStrings(prog)
+        except Exception:
+            items = (d for d in prog.getListing().getDefinedData(True) if d.hasStringValue())
+        for d in items:
+            try:
+                value = d.getValue()
+                if value is None:
+                    continue
+                addr = d.getAddress()
+                rows.append((str(addr), str(value), int(rm.getReferenceCountTo(addr))))
+            except Exception:
+                continue
+        sess.string_table = rows
+    return sess.string_table
+
+
+@tool("Analyze a binary with Ghidra", read_only=False)
+def analyze(
+    path: str,
+    language: str = "",
+    compiler: str = "",
+    base_address: str = "",
+    profile: str = "default",
+    wait: int = 90,
+) -> str:
+    """Load a binary into Ghidra and auto-analyze it; required once per file
+    before list_functions / decompile / xrefs and the other deep tools. The
+    first call boots the JVM and analyzes (seconds to minutes); the result is
+    saved per file hash, so later sessions reopen it in seconds with all
+    renames and comments. Waits up to `wait` seconds: if analysis is still
+    running it returns status "analyzing" — call analyze again to keep waiting.
+    profile="fast" skips the slow decompiler-driven analyzers for a quicker
+    first pass on large binaries. For a RAW blob with no file format (carved
+    firmware code) give language (a Ghidra language id such as
+    ARM:LE:32:Cortex, ARM:LE:32:v8, AARCH64:LE:64:v8A, MIPS:BE:32:default,
+    x86:LE:32:default) and base_address (hex load address). Returns language,
+    compiler, image base, function count and timings."""
+    if profile not in ("default", "fast"):
+        return _j({"error": f"unknown profile {profile!r}", "profiles": ["default", "fast"]})
+    if base_address and not re.fullmatch(r"(0x)?[0-9a-fA-F]+", base_address.strip()):
+        return _j({"error": f"bad base_address {base_address!r}: use hex like 0x8000000"})
+    sess = ghidra_session.open_session(
+        _existing(path), language.strip(), compiler.strip(),
+        base_address.strip().lower().removeprefix("0x"),
+    )
+    done = ghidra_session.ensure_analysis(sess, profile, max(0, min(int(wait), 600)))
+    out: dict[str, Any] = {"path": sess.path, "sha256": sess.sha256}
+    if not done:
+        import time
+
+        out["status"] = "analyzing"
+        out["elapsed_s"] = round(time.monotonic() - sess.analysis_started)
+        out["message"] = (
+            "Auto-analysis is still running. Call analyze(path) again to wait; "
+            "triage, list_strings and the firmware tools work meanwhile."
+        )
+        return _j(out)
+    with sess.lock:
+        prog = sess.program
+        out.update(
+            status="analyzed",
+            language=str(prog.getLanguageID()),
+            compiler=str(prog.getCompilerSpec().getCompilerSpecID()),
+            image_base=str(prog.getImageBase()),
+            function_count=int(prog.getFunctionManager().getFunctionCount()),
+            reused_saved_analysis=sess.reused and sess.analysis_seconds is None,
+        )
+        if sess.analysis_seconds is not None:
+            out["analysis_s"] = sess.analysis_seconds
+            out["profile"] = sess.profile
+        if sess.analysis_error:
+            out["warning"] = sess.analysis_error
+        if out["function_count"] == 0:
+            out["hint"] = (
+                "No functions found. For a raw blob, check language and "
+                "base_address; for a packed file, unpack it first."
+            )
+    return _j(out)
+
+
+@tool("List functions")
+def list_functions(
+    path: str,
+    name_filter: str = "",
+    min_size: int = 0,
+    sort: str = "address",
+    include_thunks: bool = False,
+    offset: int = 0,
+    limit: int = 100,
+) -> str:
+    """Functions Ghidra found, as tab-separated `entry size xrefs name` rows
+    with the total. sort is address, size (largest first), xrefs (most
+    referenced first — the hubs) or name. name_filter is a case-insensitive
+    regex/substring; min_size (bytes) drops stubs; thunks are hidden unless
+    include_thunks. Page with offset/limit (max 500). Use this to choose what
+    to decompile; imported functions are in list_imports."""
+    if sort not in ("address", "size", "xrefs", "name"):
+        return _j({"error": f"unknown sort {sort!r}", "sorts": ["address", "size", "xrefs", "name"]})
+    with _ghidra(path) as sess:
+        rows = _function_table(sess)
+    if not include_thunks:
+        rows = [r for r in rows if not r[5]]
+    if min_size > 0:
+        rows = [r for r in rows if r[3] >= min_size]
+    if name_filter:
+        try:
+            rx = re.compile(name_filter, re.IGNORECASE)
+            rows = [r for r in rows if rx.search(r[2])]
+        except re.error:
+            nf = name_filter.lower()
+            rows = [r for r in rows if nf in r[2].lower()]
+    if sort == "size":
+        rows = sorted(rows, key=lambda r: (-r[3], r[0]))
+    elif sort == "xrefs":
+        rows = sorted(rows, key=lambda r: (-r[4], r[0]))
+    elif sort == "name":
+        rows = sorted(rows, key=lambda r: r[2].lower())
+    total = len(rows)
+    offset = max(0, int(offset))
+    page = rows[offset : offset + max(1, min(int(limit), 500))]
+    return _table(
+        _page(total, offset, len(page), "functions"),
+        ["entry", "size", "xrefs", "name"],
+        [(r[1], r[3], r[4], r[2]) for r in page],
+    )
+
+
+def _decompile_text(sess, f, timeout: int) -> str:
+    key = (str(f.getEntryPoint()), 0)
+    hit = ghidra_session.cache_get(sess, key)
+    if hit is not None:
+        return hit
+    ifc = ghidra_session.decompiler(sess)
+    res = ifc.decompileFunction(f, int(timeout), ghidra_session.monitor())
+    if res is None or not res.decompileCompleted():
+        msg = str(res.getErrorMessage()) if res is not None else "no result"
+        raise RuntimeError(
+            f"decompilation of {f.getName()} failed or timed out after {timeout}s "
+            f"({msg.strip() or 'no message'}). Try a larger timeout, or disassemble."
+        )
+    code = str(res.getDecompiledFunction().getC()).strip()
+    ghidra_session.cache_put(sess, key, code)
+    return code
+
+
+def _names(functions, cap: int) -> str:
+    names = sorted({str(x.getName()) for x in functions})
+    more = f" (+{len(names) - cap} more)" if len(names) > cap else ""
+    return f"({len(names)}) " + ", ".join(names[:cap]) + more if names else "none"
+
+
+@tool("Decompile a function")
 def decompile(
     path: str,
     function: str,
     include_callers: bool = True,
+    include_callees: bool = True,
     include_strings: bool = True,
+    max_lines: int = 300,
+    start_line: int = 1,
     timeout: int = 60,
 ) -> str:
-    """Decompile ONE function to pseudo-C. function is a name or a hex address.
-    By default also returns the function's callers and the string literals it
-    references — this surrounding context is what makes the pseudo-C
-    interpretable (naming a function from its body alone is unreliable). Decompile
-    targeted functions, not the whole binary, to stay within context."""
+    """Decompile a function to C pseudocode. `function` is a name or a hex
+    address inside it; up to 6 comma-separated functions decompile in one
+    call. The code comes with a comment header giving the signature, callers,
+    callees (internal and imported) and the string literals it references —
+    that context is what makes pseudocode interpretable. Long functions are cut
+    at max_lines; continue with start_line. Results are cached until an edit.
+    Decompile targeted functions, not the whole binary; choose them with
+    list_functions, search_strings, xrefs or callgraph."""
+    targets = [t.strip() for t in function.split(",") if t.strip()][:6]
+    if not targets:
+        return _j({"error": "no function given"})
+    chunks = []
+    with _ghidra(path) as sess:
+        prog = sess.program
+        for target in targets:
+            f = _find_function(prog, sess.flat, target)
+            if f is None:
+                chunks.append(f"// {target}: function not found (use list_functions)")
+                continue
+            try:
+                code = _decompile_text(sess, f, timeout)
+            except Exception as e:
+                chunks.append(f"// {target}: {e}")
+                continue
+            body = f.getBody()
+            head = [
+                f"// {f.getName(True)} @ {f.getEntryPoint()}  "
+                f"size={int(body.getNumAddresses()) if body else 0}"
+            ]
+            mon = ghidra_session.monitor()
+            if include_callers:
+                head.append("// callers: " + _names(f.getCallingFunctions(mon), 20))
+            if include_callees:
+                called = list(f.getCalledFunctions(mon))
+                ext = [c for c in called if c.isExternal() or c.isThunk()]
+                own = [c for c in called if not (c.isExternal() or c.isThunk())]
+                head.append("// calls: " + _names(own, 30))
+                head.append("// imports: " + _names(ext, 30))
+            if include_strings:
+                strings = _function_strings(prog, f, 40)
+                if strings:
+                    head.append(
+                        "// strings: " + " | ".join(json.dumps(_clip(s, 100), ensure_ascii=False) for s in strings)
+                    )
+            lines = code.split("\n")
+            first = max(1, int(start_line))
+            shown = lines[first - 1 : first - 1 + max(1, int(max_lines))]
+            if first > 1 or first - 1 + len(shown) < len(lines):
+                last = first - 1 + len(shown)
+                note = f"// lines {first}-{last} of {len(lines)}"
+                if last < len(lines):
+                    note += f"; more: start_line={last + 1}"
+                head.append(note)
+            chunks.append("\n".join(head + shown))
+    return "\n\n".join(chunks)
+
+
+@tool("Disassemble instructions")
+def disassemble(path: str, address: str, count: int = 60) -> str:
+    """Disassemble `count` instructions (max 400) starting at a hex address,
+    or at the entry of a named function. Use it when pseudocode hides the
+    mechanism: an exact comparison, a jump table, an anti-debug timing check,
+    self-modifying code, a tight crypto loop. Returns `address  instruction`
+    lines; flow references are appended as `; -> target`."""
+    with _ghidra(path) as sess:
+        prog = sess.program
+        addr = _addr(prog, address) if _ADDRESS_RE.match(address.strip()) else None
+        if addr is None:
+            f = _find_function(prog, sess.flat, address)
+            if f is None:
+                return _j({"error": f"bad address or unknown function: {address!r}"})
+            addr = f.getEntryPoint()
+        listing = prog.getListing()
+        ins = listing.getInstructionAt(addr) or listing.getInstructionContaining(addr)
+        if ins is None:
+            ins = listing.getInstructionAfter(addr)
+            if ins is None:
+                return _j({"error": f"no instructions at or after {address}"})
+        fm = prog.getFunctionManager()
+        st = prog.getSymbolTable()
+        lines = []
+        current = None
+        n = max(1, min(int(count), 400))
+        while ins is not None and len(lines) < n + 8:
+            a = ins.getAddress()
+            fn = fm.getFunctionContaining(a)
+            name = str(fn.getName()) if fn is not None else None
+            if name != current:
+                lines.append(f"; --- {name or '(no function)'} ---")
+                current = name
+            text = f"{a}  {ins}"
+            for flow in ins.getFlows():
+                sym = st.getPrimarySymbol(flow)
+                text += f"  ; -> {sym.getName() if sym is not None else flow}"
+            lines.append(text)
+            n -= 1
+            if n <= 0:
+                break
+            ins = ins.getNext()
+        return "\n".join(lines)
+
+
+@tool("Cross-references to a target")
+def xrefs(path: str, target: str, offset: int = 0, limit: int = 100) -> str:
+    """Who references a function (by name) or an address (hex) — callers,
+    jumps, data pointers and reads/writes — as tab-separated `from type
+    in_function` rows with the total. Use it to trace how a suspicious
+    function, an import, a string or a constant is reached. The address of a
+    string comes from search_strings; an import's name from list_imports."""
+    with _ghidra(path) as sess:
+        prog = sess.program
+        f = _find_function(prog, sess.flat, target)
+        if f is not None:
+            addr, label = f.getEntryPoint(), str(f.getName())
+        else:
+            addr = _addr(prog, target)
+            if addr is None:
+                return _j({"error": f"target not found: {target!r} (function name or hex address)"})
+            sym = prog.getSymbolTable().getPrimarySymbol(addr)
+            label = str(sym.getName()) if sym is not None else str(addr)
+        rm = prog.getReferenceManager()
+        fm = prog.getFunctionManager()
+        total = int(rm.getReferenceCountTo(addr))
+        rows = []
+        offset = max(0, int(offset))
+        limit = max(1, min(int(limit), 500))
+        for i, r in enumerate(rm.getReferencesTo(addr)):
+            if i < offset:
+                continue
+            if len(rows) >= limit:
+                break
+            frm = r.getFromAddress()
+            inside = fm.getFunctionContaining(frm)
+            rows.append((str(frm), str(r.getReferenceType()), str(inside.getName()) if inside else "-"))
+        head = f"{label} @ {addr}: " + _page(total, offset, len(rows), "references")
+        if f is not None and f.isExternal() and total == 0:
+            head += " (external symbol: its callers go through a thunk — see list_imports refs)"
+        return _table(head, ["from", "type", "in_function"], rows)
+
+
+def _import_refs(prog, f) -> int:
+    """References to an imported function, counting the thunks that front it."""
+    rm = prog.getReferenceManager()
+    n = int(f.getSymbol().getReferenceCount())
     try:
-        flat, prog = _program(path)
-    except Exception as e:
-        return _j({"error": str(e)})
+        thunks = f.getFunctionThunkAddresses(True)
+    except TypeError:
+        thunks = f.getFunctionThunkAddresses()
+    for t in thunks or []:
+        n += int(rm.getReferenceCountTo(t))
+    return n
 
-    from ghidra.app.decompiler import DecompInterface
-    from ghidra.util.task import ConsoleTaskMonitor
 
-    f = _find_function(prog, flat, function)
-    if f is None:
-        return _j({"error": f"function not found: {function!r}"})
+@tool("List imports")
+def list_imports(path: str, name_filter: str = "", offset: int = 0, limit: int = 300) -> str:
+    """Imported (external) functions as Ghidra resolved them: tab-separated
+    `library name refs` rows, where refs counts references including through
+    thunks — an import with 0 refs is linked but unused. name_filter is a
+    case-insensitive regex/substring (e.g. "recv|send|socket"). Pass a name to
+    xrefs or callgraph(direction="callers") to find the code that uses it."""
+    with _ghidra(path) as sess:
+        prog = sess.program
+        rows = []
+        for f in prog.getFunctionManager().getExternalFunctions():
+            try:
+                lib = str(f.getParentNamespace().getName())
+            except Exception:
+                lib = "?"
+            try:
+                refs = _import_refs(prog, f)
+            except Exception:
+                refs = -1
+            rows.append((lib, str(f.getName()), refs))
+    if name_filter:
+        try:
+            rx = re.compile(name_filter, re.IGNORECASE)
+            rows = [r for r in rows if rx.search(r[1])]
+        except re.error:
+            rows = [r for r in rows if name_filter.lower() in r[1].lower()]
+    rows.sort(key=lambda r: (r[0].lower(), r[1].lower()))
+    total = len(rows)
+    offset = max(0, int(offset))
+    page = rows[offset : offset + max(1, min(int(limit), 1000))]
+    return _table(_page(total, offset, len(page), "imports"), ["library", "name", "refs"], page)
 
-    ifc = DecompInterface()
-    ifc.openProgram(prog)
-    res = ifc.decompileFunction(f, timeout, ConsoleTaskMonitor())
-    if not res or not res.decompileCompleted():
-        return _j({"error": f"decompilation failed for {function!r}"})
-    code = res.getDecompiledFunction().getC()
 
-    out: dict[str, Any] = {
-        "name": f.getName(),
-        "entry": str(f.getEntryPoint()),
-        "signature": f.getPrototypeString(True, False),
-        "pseudocode": code,
-    }
+@tool("List exports and entry points")
+def list_exports(path: str, name_filter: str = "", offset: int = 0, limit: int = 300) -> str:
+    """Exported symbols and entry points of an analyzed program (the attack
+    surface of a library, the start of an executable): tab-separated `address
+    name` rows. name_filter is a case-insensitive regex/substring."""
+    with _ghidra(path) as sess:
+        st = sess.program.getSymbolTable()
+        rows = []
+        for addr in st.getExternalEntryPointIterator():
+            sym = st.getPrimarySymbol(addr)
+            rows.append((str(addr), str(sym.getName()) if sym is not None else "?"))
+    if name_filter:
+        try:
+            rx = re.compile(name_filter, re.IGNORECASE)
+            rows = [r for r in rows if rx.search(r[1])]
+        except re.error:
+            rows = [r for r in rows if name_filter.lower() in r[1].lower()]
+    total = len(rows)
+    offset = max(0, int(offset))
+    page = rows[offset : offset + max(1, min(int(limit), 1000))]
+    return _table(_page(total, offset, len(page), "exports"), ["address", "name"], page)
 
-    if include_callers:
-        callers = sorted({c.getName() for c in f.getCallingFunctions(None)})
-        out["callers"] = callers
 
-    if include_strings:
-        # Instructions carry the references; walking every byte of the body
-        # costs one JVM round-trip per address for the same answer.
-        out["referenced_strings"] = _function_strings(prog, f, 100)
+@tool("Memory map")
+def list_segments(path: str) -> str:
+    """Memory blocks of an analyzed program: tab-separated `start end size
+    perms name` rows (perms r/w/x; `u` marks uninitialized). Shows where code
+    and data live, and writable+executable regions worth a second look."""
+    with _ghidra(path) as sess:
+        rows = []
+        for b in sess.program.getMemory().getBlocks():
+            perms = ("r" if b.isRead() else "-") + ("w" if b.isWrite() else "-") + ("x" if b.isExecute() else "-")
+            if not b.isInitialized():
+                perms += "u"
+            rows.append((str(b.getStart()), str(b.getEnd()), int(b.getSize()), perms, str(b.getName())))
+    return _table(f"{len(rows)} memory blocks", ["start", "end", "size", "perms", "name"], rows)
 
+
+@tool("Search strings and who uses them")
+def search_strings(
+    path: str, pattern: str = "", min_refs: int = 0, offset: int = 0, limit: int = 50
+) -> str:
+    """Strings Ghidra defined in an analyzed program, with their ADDRESS, the
+    number of references and the FUNCTIONS that reference them — the one-call
+    answer to "which code uses this string". `pattern` is a regex (e.g.
+    "(?i)passw|token", "https?://"); min_refs=1 drops unreferenced strings.
+    Returns tab-separated `address refs functions string` rows. Unlike
+    list_strings (file offsets, no Ghidra) this maps strings to code; pass an
+    address to xrefs for the full reference list."""
+    try:
+        rx = re.compile(pattern) if pattern else None
+    except re.error as e:
+        return _j({"error": f"bad pattern {pattern!r}: {e}"})
+    with _ghidra(path) as sess:
+        prog = sess.program
+        rows = _string_table(sess)
+        if rx is not None:
+            rows = [r for r in rows if rx.search(r[1])]
+        if min_refs > 0:
+            rows = [r for r in rows if r[2] >= min_refs]
+        total = len(rows)
+        offset = max(0, int(offset))
+        page = rows[offset : offset + max(1, min(int(limit), 300))]
+        rm = prog.getReferenceManager()
+        fm = prog.getFunctionManager()
+        out = []
+        for address, text, refs in page:
+            users: list[str] = []
+            if refs:
+                seen = set()
+                for i, r in enumerate(rm.getReferencesTo(_addr(prog, address))):
+                    if i >= 40:
+                        break
+                    fn = fm.getFunctionContaining(r.getFromAddress())
+                    if fn is not None:
+                        seen.add(str(fn.getName()))
+                users = sorted(seen)
+            shown = ",".join(users[:5]) + (f",+{len(users) - 5}" if len(users) > 5 else "")
+            out.append((address, refs, shown or "-", _clip(text, 200)))
+    return _table(_page(total, offset, len(out), "strings"), ["address", "refs", "functions", "string"], out)
+
+
+def _parse_hex_pattern(text: str) -> tuple[list[int], list[int]]:
+    tokens = text.replace(",", " ").split()
+    if len(tokens) == 1 and len(tokens[0]) > 2:
+        t = tokens[0]
+        if len(t) % 2:
+            raise ValueError("odd number of hex digits")
+        tokens = [t[i : i + 2] for i in range(0, len(t), 2)]
+    values, masks = [], []
+    for tok in tokens:
+        if tok in ("??", "?", ".."):
+            values.append(0)
+            masks.append(0)
+        else:
+            values.append(int(tok, 16))
+            masks.append(0xFF)
+    if not values or not any(masks):
+        raise ValueError("pattern needs at least one concrete byte")
+    return values, masks
+
+
+@tool("Search memory for bytes")
+def search_bytes(path: str, hex_pattern: str, limit: int = 20) -> str:
+    """Find a byte pattern in the memory of an analyzed program. hex_pattern
+    is hex bytes with ?? wildcards: "DE AD BE EF", "48 8b ?? ?? e8", or
+    "deadbeef". Returns tab-separated `address block in_function` rows. Use it
+    for magic numbers, opcode sequences, a key or table found by find_crypto,
+    or an immediate value."""
+    try:
+        values, masks = _parse_hex_pattern(hex_pattern)
+    except ValueError as e:
+        return _j({"error": f"bad hex pattern {hex_pattern!r}: {e}", "example": "48 8b ?? ?? e8"})
+    import jpype
+
+    signed = lambda xs: [x - 256 if x > 127 else x for x in xs]  # noqa: E731
+    needle = jpype.JArray(jpype.JByte)(signed(values))
+    mask = jpype.JArray(jpype.JByte)(signed(masks))
+    with _ghidra(path) as sess:
+        prog = sess.program
+        mem = prog.getMemory()
+        fm = prog.getFunctionManager()
+        rows = []
+        addr = mem.getMinAddress()
+        end = mem.getMaxAddress()
+        limit = max(1, min(int(limit), 200))
+        truncated = False
+        while addr is not None:
+            hit = mem.findBytes(addr, end, needle, mask, True, ghidra_session.monitor())
+            if hit is None:
+                break
+            if len(rows) >= limit:
+                truncated = True
+                break
+            block = mem.getBlock(hit)
+            fn = fm.getFunctionContaining(hit)
+            rows.append((str(hit), str(block.getName()) if block else "-", str(fn.getName()) if fn else "-"))
+            if hit.equals(end):
+                break
+            addr = hit.next()
+    head = f"{len(rows)} matches" + (f" (stopped at limit={limit}; more exist)" if truncated else "")
+    return _table(head, ["address", "block", "in_function"], rows)
+
+
+@tool("Read memory at an address")
+def read_memory(path: str, address: str, length: int = 128) -> str:
+    """Hex + ASCII dump of `length` bytes (max 2048) at a virtual ADDRESS of
+    an analyzed program — a global, a table, a key, an encoded buffer a
+    function reads. For bytes at a FILE offset (no Ghidra) use hexdump."""
+    with _ghidra(path) as sess:
+        prog = sess.program
+        addr = _addr(prog, address)
+        if addr is None:
+            return _j({"error": f"bad address: {address!r}"})
+        n = max(1, min(int(length), 2048))
+        try:
+            raw = sess.flat.getBytes(addr, n)
+        except Exception as e:
+            return _j({"error": f"cannot read {n} bytes at {addr}: {e}",
+                       "hint": "the range may be unmapped or uninitialized; see list_segments"})
+        blob = bytes(b & 0xFF for b in raw)
+        block = prog.getMemory().getBlock(addr)
+        sym = prog.getSymbolTable().getPrimarySymbol(addr)
+    head = f"# {len(blob)} bytes at {addr}"
+    if block is not None:
+        head += f" in {block.getName()}"
+    if sym is not None:
+        head += f" ({sym.getName()})"
+    return head + "\n" + firmware.format_hexdump(blob, int(addr.getOffset()))
+
+
+@tool("Call graph around a function")
+def callgraph(
+    path: str, function: str, direction: str = "callees", depth: int = 2, limit: int = 150
+) -> str:
+    """The call tree around a function, indented one level per call:
+    direction="callees" (what it calls, down to imports) or "callers" (how it
+    is reached, up to the entry points). depth 1-6. Imports are marked [import];
+    a function already expanded above is marked [seen]. Use callers to trace
+    from a dangerous import or sink back to an input handler, callees to see
+    what a handler ultimately does, before decompiling the nodes that matter."""
+    if direction not in ("callees", "callers"):
+        return _j({"error": f"unknown direction {direction!r}", "directions": ["callees", "callers"]})
+    depth = max(1, min(int(depth), 6))
+    limit = max(1, min(int(limit), 500))
+    with _ghidra(path) as sess:
+        root = _need_function(sess, function)
+        mon = ghidra_session.monitor()
+        lines = [f"{root.getName()} @ {root.getEntryPoint()}"]
+        seen = {str(root.getEntryPoint())}
+        truncated = False
+
+        def walk(f, level: int) -> None:
+            nonlocal truncated
+            nxt = f.getCalledFunctions(mon) if direction == "callees" else f.getCallingFunctions(mon)
+            for g in sorted(nxt, key=lambda x: str(x.getName())):
+                if len(lines) > limit:
+                    truncated = True
+                    return
+                key = str(g.getEntryPoint())
+                ext = g.isExternal() or g.isThunk()
+                tag = " [import]" if ext else (" [seen]" if key in seen else "")
+                lines.append("  " * level + f"{g.getName()}" + ("" if ext else f" @ {key}") + tag)
+                if ext or key in seen:
+                    continue
+                seen.add(key)
+                if level < depth:
+                    walk(g, level + 1)
+
+        walk(root, 1)
+    head = f"# {direction} of {root.getName()}, depth {depth}, {len(lines) - 1} nodes"
+    if truncated:
+        head += f" (cut at limit={limit}; lower depth or start deeper)"
+    return head + "\n" + "\n".join(lines)
+
+
+@tool("Rename a function", read_only=False)
+def rename_function(path: str, target: str, new_name: str) -> str:
+    """Rename a function (by current name or hex address) and save it to the
+    Ghidra project. Record what you have established — `FUN_00401abc` becomes
+    `decrypt_config` — so later decompilations, xrefs and call graphs read in
+    your names, in this session and the next."""
+    from ghidra.program.model.symbol import SourceType
+
+    with _ghidra(path) as sess:
+        f = _need_function(sess, target)
+        old = str(f.getName())
+        with _transaction(sess, "rename function"):
+            f.setName(new_name, SourceType.USER_DEFINED)
+        return _commit(sess, "rename", {"renamed": old, "to": new_name, "entry": str(f.getEntryPoint())})
+
+
+@tool("Rename a local variable or parameter", read_only=False)
+def rename_variable(path: str, function: str, old_name: str, new_name: str) -> str:
+    """Rename a local variable or parameter as it appears in the decompiled
+    code of a function (e.g. `local_28` -> `key_len`, `param_1` -> `packet`)
+    and save it. Makes the next decompile of that function read in your terms."""
+    from ghidra.program.model.pcode import HighFunctionDBUtil
+    from ghidra.program.model.symbol import SourceType
+
+    with _ghidra(path) as sess:
+        f = _need_function(sess, function)
+        res = ghidra_session.decompiler(sess).decompileFunction(f, 60, ghidra_session.monitor())
+        high = res.getHighFunction() if res is not None else None
+        if high is None:
+            return _j({"error": f"could not decompile {f.getName()} to resolve its variables"})
+        symbols = list(high.getLocalSymbolMap().getSymbols())
+        match = [s for s in symbols if str(s.getName()) == old_name]
+        if not match:
+            return _j({"error": f"no variable {old_name!r} in {f.getName()}",
+                       "variables": sorted(str(s.getName()) for s in symbols)[:60]})
+        with _transaction(sess, "rename variable"):
+            HighFunctionDBUtil.updateDBVariable(match[0], new_name, None, SourceType.USER_DEFINED)
+        return _commit(sess, "rename variable",
+                       {"function": str(f.getName()), "renamed": old_name, "to": new_name})
+
+
+@tool("Set a function prototype", read_only=False)
+def set_prototype(path: str, function: str, prototype: str) -> str:
+    """Apply a C prototype to a function and save it, e.g.
+    "int parse_packet(char *buf, unsigned int len)". Sets the return type,
+    name, parameter names and types in one step; the decompiler then
+    propagates the types into this function and its callers. Types must exist
+    in the program (C base types, or types Ghidra already knows)."""
+    from ghidra.app.cmd.function import ApplyFunctionSignatureCmd
+    from ghidra.app.util.parser import FunctionSignatureParser
+    from ghidra.program.model.symbol import SourceType
+
+    with _ghidra(path) as sess:
+        prog = sess.program
+        f = _need_function(sess, function)
+        old = str(f.getPrototypeString(True, False))
+        try:
+            parser = FunctionSignatureParser(prog.getDataTypeManager(), None)
+            sig = parser.parse(f.getSignature(), prototype.strip().rstrip(";"))
+        except Exception as e:
+            return _j({"error": f"could not parse prototype: {e}",
+                       "hint": "use C syntax with known types, e.g. 'int f(char *buf, int len)'"})
+        with _transaction(sess, "set prototype"):
+            cmd = ApplyFunctionSignatureCmd(f.getEntryPoint(), sig, SourceType.USER_DEFINED)
+            if not cmd.applyTo(prog):
+                raise RuntimeError(f"Ghidra rejected the prototype: {cmd.getStatusMsg()}")
+        return _commit(sess, "set prototype",
+                       {"entry": str(f.getEntryPoint()), "was": old,
+                        "now": str(f.getPrototypeString(True, False))})
+
+
+@tool("Name an address", read_only=False)
+def set_label(path: str, address: str, name: str) -> str:
+    """Give a data address a name (a global, a table, a key buffer, a string)
+    and save it — `DAT_0040c010` becomes `xor_key`. For functions use
+    rename_function."""
+    from ghidra.program.model.symbol import SourceType
+
+    with _ghidra(path) as sess:
+        prog = sess.program
+        addr = _addr(prog, address)
+        if addr is None:
+            return _j({"error": f"bad address: {address!r}"})
+        with _transaction(sess, "label"):
+            sym = prog.getSymbolTable().createLabel(addr, name, SourceType.USER_DEFINED)
+            sym.setPrimary()
+        return _commit(sess, "label", {"address": str(addr), "name": name})
+
+
+@tool("Attach a comment", read_only=False)
+def set_comment(path: str, address: str, comment: str, kind: str = "plate") -> str:
+    """Attach a comment at a hex address and save it. kind is plate (block
+    header, the default — shown above a function in decompiled output), pre
+    (line above an instruction) or eol (end of line). Record what a block or
+    function does and the evidence for it."""
+    if kind not in ("plate", "pre", "eol"):
+        return _j({"error": f"unknown kind {kind!r}", "kinds": ["plate", "pre", "eol"]})
+    with _ghidra(path) as sess:
+        prog = sess.program
+        addr = _addr(prog, address)
+        if addr is None:
+            return _j({"error": f"bad address: {address!r}"})
+        if prog.getListing().getCodeUnitAt(addr) is None:
+            return _j({"error": f"no instruction or data starts at {address}"})
+        setter = {"plate": sess.flat.setPlateComment, "pre": sess.flat.setPreComment,
+                  "eol": sess.flat.setEOLComment}[kind]
+        with _transaction(sess, "comment"):
+            setter(addr, comment)
+        return _commit(sess, "comment", {"address": str(addr), "kind": kind})
+
+
+@tool("Server and session status")
+def session_status() -> str:
+    """What the server has loaded: whether the Ghidra JVM is running, each open
+    program with its state (imported / analyzing with elapsed seconds /
+    analyzed), whether saved analysis was reused, where projects are stored,
+    and the server version. Use it to check on a running analysis or to see
+    why a deep tool is not answering."""
+    out = ghidra_session.status()
+    out["version"] = __version__
     return _j(out)
 
 
-@mcp.tool()
-def disassemble(path: str, address: str, count: int = 60) -> str:
-    """Disassemble `count` instructions starting at a hex address (e.g.
-    0x401000). Use when you need the raw machine instructions rather than
-    pseudo-C — checking a specific check, a jump table, or self-modifying code."""
-    try:
-        flat, prog = _program(path)
-    except Exception as e:
-        return _j({"error": str(e)})
-    try:
-        addr = flat.toAddr(address)
-    except Exception:
-        return _j({"error": f"bad address: {address!r}"})
-    listing = prog.getListing()
-    insns = []
-    ins = listing.getInstructionAt(addr)
-    while ins is not None and len(insns) < count:
-        insns.append({"addr": str(ins.getAddress()), "asm": str(ins)})
-        ins = ins.getNext()
-    return _j({"address": address, "count": len(insns), "instructions": insns})
-
-
-@mcp.tool()
-def xrefs(path: str, target: str) -> str:
-    """Find cross-references TO a function (by name) or an address (hex): who
-    calls it / points at it, and from where. Use to trace how a suspicious
-    function or a string/constant is reached."""
-    try:
-        flat, prog = _program(path)
-    except Exception as e:
-        return _j({"error": str(e)})
-
-    f = _find_function(prog, flat, target)
-    if f is not None:
-        addr = f.getEntryPoint()
-        label = f.getName()
-    else:
-        try:
-            addr = flat.toAddr(target)
-            label = target
-        except Exception:
-            return _j({"error": f"target not found: {target!r}"})
-
-    rm = prog.getReferenceManager()
-    fm = prog.getFunctionManager()
-    refs = []
-    for r in rm.getReferencesTo(addr):
-        frm = r.getFromAddress()
-        containing = fm.getFunctionContaining(frm)
-        refs.append(
-            {
-                "from": str(frm),
-                "in_function": containing.getName() if containing else None,
-                "type": str(r.getReferenceType()),
-            }
-        )
-    return _j({"target": label, "address": str(addr), "xref_count": len(refs), "xrefs": refs})
-
-
-@mcp.tool()
-def rename_function(path: str, target: str, new_name: str) -> str:
-    """Rename a function (by current name or hex address) and persist it to the
-    Ghidra project. Use this to record what you've figured out — a function you
-    identified as the C2 beacon becomes `c2_beacon`, so later decompilations and
-    xrefs read in your names instead of `FUN_00401abc`. Understanding accumulates
-    in the project across queries and iterations."""
-    try:
-        flat, prog = _program(path)
-    except Exception as e:
-        return _j({"error": str(e)})
-    from ghidra.program.model.symbol import SourceType
-
-    f = _find_function(prog, flat, target)
-    if f is None:
-        return _j({"error": f"function not found: {target!r}"})
-    old = f.getName()
-    tx = prog.startTransaction("re-workbench rename")
-    ok = True
-    try:
-        f.setName(new_name, SourceType.USER_DEFINED)
-    except Exception as e:
-        ok = False
-        err = str(e)
-    finally:
-        prog.endTransaction(tx, ok)
-    if not ok:
-        return _j({"error": err})
-    try:
-        prog.save("re-workbench rename", ghidra_session.monitor())
-    except Exception:
-        pass  # persists on session close regardless
-    return _j({"renamed": old, "to": new_name, "entry": str(f.getEntryPoint())})
-
-
-@mcp.tool()
-def set_comment(path: str, address: str, comment: str) -> str:
-    """Attach a plate comment at a hex address in the Ghidra project — record a
-    note about what a block does. Persists like rename_function."""
-    try:
-        flat, prog = _program(path)
-    except Exception as e:
-        return _j({"error": str(e)})
-    try:
-        addr = flat.toAddr(address)
-    except Exception:
-        return _j({"error": f"bad address: {address!r}"})
-    from ghidra.program.model.listing import CodeUnit
-
-    listing = prog.getListing()
-    cu = listing.getCodeUnitAt(addr)
-    if cu is None:
-        return _j({"error": f"no code unit at {address}"})
-    tx = prog.startTransaction("re-workbench comment")
-    try:
-        cu.setComment(CodeUnit.PLATE_COMMENT, comment)
-    finally:
-        prog.endTransaction(tx, True)
-    try:
-        prog.save("re-workbench comment", ghidra_session.monitor())
-    except Exception:
-        pass
-    return _j({"address": address, "comment": comment})
-
-
-@mcp.tool()
-def session_status() -> str:
-    """List binaries currently loaded and cached in the Ghidra session."""
-    return _j({"open_programs": ghidra_session.open_paths()})
+@tool("Close a program", read_only=False)
+def close_program(path: str) -> str:
+    """Save and close an analyzed program, freeing its memory and decompiler
+    process. The saved analysis stays on disk and reopens quickly. Use it when
+    working through many binaries (e.g. every ELF in a firmware rootfs)."""
+    closed = ghidra_session.close(path)
+    return _j({"closed": closed, "open_programs": ghidra_session.open_paths()})
 
 
 # --------------------------------------------------------------------------
@@ -653,7 +1545,7 @@ def _dry_run(
     return out
 
 
-@mcp.tool()
+@tool("Rank functions by a question")
 def rank_functions(
     path: str,
     question: str,
@@ -843,7 +1735,7 @@ def rank_functions(
     return _j(out)
 
 
-@mcp.tool()
+@tool("Rank strings by a question")
 def rank_strings(
     path: str,
     question: str,
@@ -1012,7 +1904,7 @@ def rank_strings(
     return _j(out)
 
 
-@mcp.tool()
+@tool("Ranking layer status")
 def decision_status() -> str:
     """Report whether the optional decision-ranking layer is configured and
     reachable, which model answers, and the measured limits that constrain how
@@ -1073,7 +1965,33 @@ def decision_status() -> str:
 
 
 def main() -> None:
-    mcp.run()
+    """Serve over stdio, keeping the protocol stream clean.
+
+    The JVM, Ghidra's loggers and native libraries write to file descriptor 1
+    whenever they like, and one stray line there corrupts the JSON-RPC stream.
+    So the real stdout is duplicated for MCP's exclusive use and fd 1 is
+    pointed at stderr before anything else can write to it.
+    """
+    import logging
+    from io import TextIOWrapper
+
+    from mcp.server.stdio import stdio_server
+
+    logging.getLogger("mcp").setLevel(logging.WARNING)
+
+    protocol_fd = os.dup(1)
+    os.dup2(2, 1)
+    sys.stdout = sys.stderr
+    atexit.register(ghidra_session.close_all)
+
+    async def serve() -> None:
+        out = anyio.wrap_file(TextIOWrapper(os.fdopen(protocol_fd, "wb"), encoding="utf-8"))
+        async with stdio_server(stdout=out) as (reader, writer):
+            await mcp._mcp_server.run(
+                reader, writer, mcp._mcp_server.create_initialization_options()
+            )
+
+    anyio.run(serve)
 
 
 if __name__ == "__main__":
