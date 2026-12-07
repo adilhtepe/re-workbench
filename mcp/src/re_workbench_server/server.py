@@ -1964,6 +1964,26 @@ def decision_status() -> str:
     return _j(status)
 
 
+def _apply_plugin_options() -> None:
+    """Fold the plugin's options into the variables Ghidra and JPype read.
+
+    A plugin option wins over the inherited environment. A host substitutes an
+    unset option or variable with an empty string, and an empty JAVA_HOME is
+    worse than none (it stops the JDK being found at all), so empty values are
+    removed rather than passed on.
+    """
+    for option, variable in (
+        ("RE_WORKBENCH_GHIDRA_DIR", "GHIDRA_INSTALL_DIR"),
+        ("RE_WORKBENCH_JAVA_HOME", "JAVA_HOME"),
+    ):
+        value = os.environ.get(option, "").strip()
+        if value and not value.startswith("${"):
+            os.environ[variable] = str(Path(value).expanduser())
+        current = os.environ.get(variable)
+        if current is not None and (not current.strip() or current.startswith("${")):
+            del os.environ[variable]
+
+
 def main() -> None:
     """Serve over stdio, keeping the protocol stream clean.
 
@@ -1979,6 +1999,7 @@ def main() -> None:
 
     logging.getLogger("mcp").setLevel(logging.WARNING)
 
+    _apply_plugin_options()
     protocol_fd = os.dup(1)
     os.dup2(2, 1)
     sys.stdout = sys.stderr

@@ -1,35 +1,40 @@
-# Related RE skills (installed, invoke by name — not bundled)
+# Related reverse-engineering skills (optional, not bundled)
 
-These reverse-engineering skills are already installed and active on this machine
-(from `anthropic-cybersecurity-skills` and the `reverse-engineering` plugin).
-re-workbench does the Ghidra/lief tooling; reach for these for technique depth on
-a specific artifact type. Invoke a skill by its name via the Skill tool.
+re-workbench provides the Ghidra and lief tooling. For technique depth on one
+kind of artifact, other skill collections go further. None of them ships with
+this plugin and they may not be installed: use one only if its name appears in
+the list of available skills in this session, and never tell the user a skill
+exists on their machine without seeing it there. If a useful one is missing,
+name it as something they could install and carry on with the tools you have.
 
-## Malware RE
-- `reverse-engineering-malware-with-ghidra` — Ghidra disassembly/decompilation workflow
-- `analyzing-golang-malware-with-ghidra` — Go-specific (runtime, string recovery)
-- `reverse-engineering-rust-malware` — Rust binary RE
-- `reverse-engineering-dotnet-malware-with-dnspy` — .NET / IL decompilation
-- `extracting-config-from-agent-tesla-rat` — RAT config recovery pattern
-- `reverse-engineering-ransomware-encryption-routine` — crypto-routine RE for decryptor flaws
-- `analyzing-cobalt-strike-beacon-configuration` — beacon config extraction
-- `analyzing-linux-elf-malware` — ELF malware static/dynamic
-- `analyzing-bootkit-and-rootkit-samples`, `analyzing-uefi-bootkit-persistence` — boot/UEFI implants
-- `performing-static-malware-analysis-with-pe-studio` — PE static triage
-- `performing-malware-triage-with-yara` — YARA classification
+The names below come from the `anthropic-cybersecurity-skills` collection and
+the `reverse-engineering` plugin (marked "plugin").
 
-## Unpacking & deobfuscation
-- `analyzing-packed-malware-with-upx-unpacker` — UPX and packing
+## Malware
+- `reverse-engineering-malware-with-ghidra` — Ghidra workflow for samples
+- `analyzing-golang-malware-with-ghidra` — Go runtime, string recovery
+- `reverse-engineering-rust-malware` — Rust binaries
+- `reverse-engineering-dotnet-malware-with-dnspy` — .NET / IL (Ghidra is the
+  wrong tool for managed code)
+- `reverse-engineering-ransomware-encryption-routine` — crypto-routine review
+- `analyzing-cobalt-strike-beacon-configuration`, `extracting-config-from-agent-tesla-rat`
+  — configuration extraction
+- `analyzing-linux-elf-malware`, `performing-static-malware-analysis-with-pe-studio`
+- `analyzing-bootkit-and-rootkit-samples`, `analyzing-uefi-bootkit-persistence`
+- `performing-malware-triage-with-yara`
+
+## Unpacking and deobfuscation
+- `analyzing-packed-malware-with-upx-unpacker` — when `triage` reports
+  `packer_indicators`
+- `analyzing-malware-sandbox-evasion-techniques`; (plugin) `anti-reversing-techniques`
 - `deobfuscating-javascript-malware`, `deobfuscating-powershell-obfuscated-malware`
 - `analyzing-macro-malware-in-office-documents`, `analyzing-pdf-malware-with-pdfid`
-- `analyzing-malware-sandbox-evasion-techniques` — anti-analysis defeat
-- (plugin) `anti-reversing-techniques` — anti-debug/anti-VM/obfuscation defeat
 
-## Firmware / IoT / embedded
-- `performing-firmware-extraction-with-binwalk` — when binwalk is available
-- `performing-firmware-malware-analysis` — embedded backdoor RE
-- `performing-plc-firmware-security-analysis` — PLC/ICS firmware
-- `auditing-uefi-firmware-with-chipsec` — SPI-flash/UEFI config audit
+## Firmware and embedded
+- `performing-firmware-extraction-with-binwalk` — when binwalk is installed
+- `performing-firmware-malware-analysis` — embedded backdoors
+- `performing-plc-firmware-security-analysis` — PLC / ICS
+- `auditing-uefi-firmware-with-chipsec` — SPI flash and UEFI configuration
 
 ## Mobile
 - `reverse-engineering-android-malware-with-jadx`, `analyzing-android-malware-with-apktool`
@@ -38,16 +43,16 @@ a specific artifact type. Invoke a skill by its name via the Skill tool.
 
 ## Memory forensics
 - `analyzing-memory-dumps-with-volatility`, `performing-memory-forensics-with-volatility3`
-- `extracting-credentials-from-memory-dump`, `extracting-memory-artifacts-with-rekall`
-- `analyzing-linux-kernel-rootkits`, `detecting-rootkit-activity`
+- `extracting-credentials-from-memory-dump`, `analyzing-linux-kernel-rootkits`
 - (plugin) `memory-forensics`
 
-## Exploitation & protocol
-- `performing-binary-exploitation-analysis` — memory corruption / ROP
-- `analyzing-heap-spray-exploitation`
+## Protocols and exploitation analysis
 - (plugin) `protocol-reverse-engineering` — proprietary protocol dissection
 - `analyzing-network-traffic-of-malware`, `analyzing-network-covert-channels-in-malware`
+- `performing-binary-exploitation-analysis`, `analyzing-heap-spray-exploitation`
 
-## Dynamic / sandbox
-- `performing-automated-malware-analysis-with-cape`, `analyzing-malware-behavior-with-cuckoo-sandbox`
-- `performing-dynamic-analysis-with-any-run`
+## Dynamic analysis
+- `performing-automated-malware-analysis-with-cape`,
+  `analyzing-malware-behavior-with-cuckoo-sandbox`,
+  `performing-dynamic-analysis-with-any-run` — re-workbench is static only;
+  these cover running the sample

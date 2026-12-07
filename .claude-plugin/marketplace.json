@@ -1,15 +1,15 @@
 {
   "name": "re-workbench",
-  "description": "Ghidra-powered reverse engineering & firmware analysis workbench — headless decompilation, binary triage, firmware/IoT recon, and autonomous RE as MCP tools",
-  "version": "0.1.0",
   "owner": {
     "name": "adilhtepe"
   },
+  "description": "Ghidra-powered reverse engineering and firmware analysis workbench for Claude",
   "plugins": [
     {
       "name": "re-workbench",
       "source": "./",
-      "description": "Headless Ghidra decompilation, binary triage, firmware/IoT recon, and autonomous RE — as MCP tools, skills, and an agent"
+      "description": "Binary triage, headless Ghidra decompilation, firmware/IoT recon and autonomous RE — MCP tools, skills and an agent",
+      "category": "security"
     }
   ]
 }

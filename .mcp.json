@@ -4,13 +4,19 @@
       "command": "uv",
       "args": [
         "run",
+        "--quiet",
+        "--frozen",
+        "--no-dev",
         "--directory",
         "${CLAUDE_PLUGIN_ROOT}/mcp",
         "re-workbench-server"
       ],
       "env": {
-        "GHIDRA_INSTALL_DIR": "${GHIDRA_INSTALL_DIR}",
-        "JAVA_HOME": "${JAVA_HOME}"
+        "RE_WORKBENCH_GHIDRA_DIR": "${user_config.ghidra_install_dir}",
+        "RE_WORKBENCH_JAVA_HOME": "${user_config.java_home}",
+        "GHIDRA_INSTALL_DIR": "${GHIDRA_INSTALL_DIR:-}",
+        "JAVA_HOME": "${JAVA_HOME:-}",
+        "UV_PROJECT_ENVIRONMENT": "${CLAUDE_PLUGIN_DATA}/venv"
       }
     }
   }

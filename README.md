@@ -1,44 +1,75 @@
 # re-workbench
 
-Ghidra-powered reverse engineering & firmware/IoT analysis — headless
-decompilation, binary triage, firmware unpacking, and autonomous analysis as
-an MCP server, skills, an autonomous agent, and slash commands.
+Reverse engineering and firmware analysis for Claude: an MCP server that drives
+headless Ghidra, plus the skills and an agent that know how to use it.
 
-## What's in it
-
-- **MCP server** (`mcp/`) — Ghidra headless (via PyGhidra) + lief triage, exposed
-  as tools: `triage`, `list_strings`, `scan_firmware`, `analyze`,
-  `list_functions`, `decompile` (with callers + referenced strings),
-  `disassemble`, `xrefs`, `session_status`. One JVM boots once; analyzed
-  programs are cached for the session. Optionally `rank_functions`,
-  `rank_strings` and `decision_status` — ordering help from a local decision
-  model, off by default (see below).
-- **Skills** — `ghidra-triage` (drive the tools to understand a binary),
-  `firmware-recon` (unpack/triage firmware without binwalk).
-- **Agent** — `re-analyst`: dispatch with a file path and it self-drives the full
-  analysis level by level, minimizing tokens (cheap tools first, decompile only
-  targeted functions), and writes a report to `re-findings/`.
-- **Commands** — `/re <path>` (one-shot autonomous) and `/re-loop <path>`
-  (deep iterative loop for large targets).
+- **MCP server** (`mcp/`) — 28 tools. Instant triage with lief, firmware
+  scanning and carving in pure Python, and Ghidra's decompiler through
+  PyGhidra. One JVM per session; every analyzed binary is saved to a Ghidra
+  project keyed by its SHA-256, so reopening a file takes seconds and the
+  renames, prototypes and comments you set are still there.
+- **Skills** — `ghidra-triage` (understand a binary), `firmware-recon` (map and
+  unpack an image); both load on their own when the task calls for them.
+  `/re-workbench:re <path>` runs a whole analysis; `/re-workbench:re-loop <path>`
+  runs it as an iterative loop for large targets (needs the `ralph-loop` plugin).
+- **Agent** — `re-analyst`: give it a path and it works level by level, cheap
+  tools first, and writes a report to `re-findings/`.
 
 ## Requirements
 
-- [uv](https://docs.astral.sh/uv/) — manages the Python venv automatically
-- Ghidra 10.4+ (12.x recommended)
-- JDK 17+ (JDK 21 required for Ghidra 12)
+| | |
+| --- | --- |
+| [uv](https://docs.astral.sh/uv/) | creates the Python environment on first launch |
+| Ghidra **12.0 or newer** | needed by the Ghidra-backed tools only |
+| JDK 21 (JDK 25 for Ghidra 12.2+) | on `PATH`, or pointed to explicitly |
 
-## Configuration
+Without Ghidra the server still starts, and `triage`, `list_strings`,
+`scan_firmware`, `carve`, `find_crypto` and `hexdump` work. The Ghidra tools
+answer with what to configure.
 
-Copy `.mcp.json.example` to `.mcp.json` and fill in your paths:
+## Install
+
+### Claude Code
+
+```
+/plugin marketplace add adilhtepe/re-workbench
+/plugin install re-workbench@re-workbench
+```
+
+On enabling the plugin you are asked for two optional settings:
+
+- **Ghidra install directory** — the folder that contains `ghidraRun`.
+- **Java home** — only if `java` is not on `PATH`.
+
+Leave them empty if `GHIDRA_INSTALL_DIR` (and `JAVA_HOME`) are already set in
+the environment Claude Code starts from; the plugin option wins when both are
+present. Change them later from `/plugin`.
+
+The first launch downloads the Python dependencies (about 100 MB, mostly
+PyGhidra's JPype and lief). If the server shows as failed right after
+installing, that download outran the 30-second startup limit: run `/mcp` and
+reconnect, or start once with `MCP_TIMEOUT=120000`. Later starts take about a
+second.
+
+### Claude desktop (Cowork)
+
+The server is a local process, so it is available in sessions that run on your
+own computer, where uv, Ghidra and the files you want to analyze are. In a
+cloud session the skills load but the tools do not.
+
+### Other MCP clients
+
+Clone the repository and point the client at the server over stdio.
+`.mcp.json.example` is a complete configuration to copy from:
 
 ```json
 {
   "mcpServers": {
     "re-workbench": {
       "command": "uv",
-      "args": ["run", "--directory", "/path/to/re-workbench/mcp", "re-workbench-server"],
+      "args": ["run", "--quiet", "--frozen", "--no-dev", "--directory", "/path/to/re-workbench/mcp", "re-workbench-server"],
       "env": {
-        "GHIDRA_INSTALL_DIR": "/path/to/ghidra_12.1.3_PUBLIC",
+        "GHIDRA_INSTALL_DIR": "/path/to/ghidra_12.0_PUBLIC",
         "JAVA_HOME": "/path/to/jdk-21"
       }
     }
@@ -46,55 +77,82 @@ Copy `.mcp.json.example` to `.mcp.json` and fill in your paths:
 }
 ```
 
-Ghidra projects land in `$TMPDIR/re-workbench-ghidra` so read-only source dirs
-(like System32) never block analysis. Override with `RE_WORKBENCH_PROJECTS`.
+## Tools
 
-Python deps are managed by `uv` from `mcp/pyproject.toml` (pinned to Python 3.12
-via `mcp/.python-version` — jpype1 has no prebuilt wheel for 3.14 yet). `uv sync`
-runs automatically on first launch.
+All tools take absolute paths. Listings come back as tab-separated text with
+the total and the next offset on the first line, so results are small and
+nothing is cut off silently.
 
-## Install
+**No Ghidra needed**
 
-### Claude Code (plugin)
+| tool | what it gives you |
+| --- | --- |
+| `triage` | format, architecture, hashes, mitigations, sections with entropy, imports grouped by capability, packer indicators |
+| `list_strings` | strings with offsets, filtered by regex or by class (url, credential, key material, path, …) |
+| `scan_firmware` | validated signature hits with sizes, entropy regions, a plaintext / compressed / encrypted verdict |
+| `carve` | cuts an object out by offset, decompresses gzip/xz/lzma/bzip2/zlib, and names the command that extracts a filesystem |
+| `find_crypto` | algorithms identified by their constants |
+| `hexdump` | any region of a file |
 
-```
-/plugin install re-workbench@https://github.com/adilhtepe/re-workbench
-```
+**Ghidra — reading**
 
-Restart the app after install so the MCP server registers.
+| tool | what it gives you |
+| --- | --- |
+| `analyze` | loads and auto-analyzes (or reopens the saved analysis); `profile="fast"` for a quicker first pass; raw blobs take `language` and `base_address` |
+| `list_functions` | filter by name or size, sort by address, size or inbound references |
+| `decompile` | pseudo-C with callers, callees, imports reached and strings referenced; up to six functions per call |
+| `disassemble` | instructions at an address |
+| `xrefs` | references to a function, import, string or address |
+| `list_imports`, `list_exports`, `list_segments` | the surface and the memory map |
+| `search_strings` | strings by regex, with the functions that use them |
+| `search_bytes`, `read_memory` | byte patterns and raw memory |
+| `callgraph` | callers or callees of a function to a chosen depth |
 
-### OpenClaw
+**Ghidra — recording what you learn** (saved to the project)
 
-Clone the repo, then add to OpenClaw's MCP server config (`~/.openclaw/mcp.json`
-or equivalent):
+`rename_function`, `rename_variable`, `set_prototype`, `set_label`, `set_comment`
 
-```json
-{
-  "servers": {
-    "re-workbench": {
-      "command": "uv",
-      "args": ["run", "--directory", "/path/to/re-workbench/mcp", "re-workbench-server"],
-      "transport": "stdio",
-      "env": {
-        "GHIDRA_INSTALL_DIR": "/path/to/ghidra",
-        "JAVA_HOME": "/path/to/jdk-21"
-      }
-    }
-  }
-}
-```
+**Session**
 
-Restart OpenClaw after adding the server.
+`session_status`, `close_program`
 
-### Any MCP-stdio client
+**Optional ranking** (off unless configured, see below)
 
-The server speaks MCP over stdio. Point your client at:
+`rank_functions`, `rank_strings`, `decision_status`
 
-```
-command: uv
-args:    run --directory /path/to/re-workbench/mcp re-workbench-server
-env:     GHIDRA_INSTALL_DIR=/path/to/ghidra  JAVA_HOME=/path/to/jdk-21
-```
+## Configuration
+
+Environment variables read by the server. In Claude Code the first two are
+normally set through the plugin options instead.
+
+| variable | default | meaning |
+| --- | --- | --- |
+| `GHIDRA_INSTALL_DIR` | — | Ghidra folder |
+| `JAVA_HOME` | `java` on `PATH` | JDK to run Ghidra with |
+| `RE_WORKBENCH_PROJECTS` | the user cache directory, under `re-workbench/ghidra-projects` | where analyzed projects are kept |
+| `RE_WORKBENCH_JVM_HEAP` | JVM default | `-Xmx` value such as `4g`, for large binaries |
+
+Analyzed projects are never written next to the input file, so read-only
+locations are fine. A project is named after the file and the first twelve
+characters of its SHA-256: a changed file gets a fresh analysis, a moved or
+renamed one reuses the old. Delete the directory to reclaim the space; nothing
+else is stored there.
+
+## Troubleshooting
+
+- **The tools are missing.** Check `/mcp`. A failed first start is usually the
+  dependency download (see Install); `uv` not being on the `PATH` Claude Code
+  sees is the other common cause.
+- **`analyze` says Ghidra is not configured.** Set the plugin option or
+  `GHIDRA_INSTALL_DIR`, then reconnect the server.
+- **`analyze` fails while starting the JVM.** Ghidra 12 needs JDK 21 and
+  Ghidra 12.2 needs JDK 25; set the Java option to a matching JDK.
+- **`analyze` returns `"status": "analyzing"`.** Auto-analysis of a large
+  binary is still running in the background. Call it again; `session_status`
+  shows the elapsed time.
+- **Zero functions.** A raw blob needs `language` (for example
+  `ARM:LE:32:v7`) and usually `base_address`; a packed file has to be
+  unpacked first.
 
 ## Optional decision-model ranking
 
@@ -115,11 +173,13 @@ standard library.
 
 ### Setup
 
-Point the server at a decision endpoint **on loopback**:
+Point the server at a decision endpoint **on loopback**. With the Claude Code
+plugin, set these variables in the environment Claude Code starts from (the
+server inherits it); with another client, put them in its `env` block:
 
 ```json
 "env": {
-  "GHIDRA_INSTALL_DIR": "/path/to/ghidra_12.1.3_PUBLIC",
+  "GHIDRA_INSTALL_DIR": "/path/to/ghidra_12.0_PUBLIC",
   "JAVA_HOME": "/path/to/jdk-21",
 
   "RE_WORKBENCH_DECISION_URL": "http://127.0.0.1:8009",
@@ -237,33 +297,46 @@ scored under another row's `key`, and the runner warns about repeated keys,
 clamped rows, rows it could not score, and rows whose evidence does not share
 one set of template field labels with the rest.
 
-### Tests
-
-The full suite needs the project's dependencies, because the tests for the MCP
-tools import the server module and therefore the `mcp` SDK:
+## Development
 
 ```
-uv run --directory mcp python -m unittest discover -s tests -v
+cd mcp
+uv run python -m unittest discover -s tests
 ```
 
-Stdlib `unittest`, no test-only dependency: the protocol-level tests stand up
-their own loopback HTTP stub rather than needing a decision server.
+Stdlib `unittest`, no test-only dependency. The suite covers the firmware and
+triage code on synthetic files, the ranking layer against its own loopback
+stub, the MCP protocol end to end over stdio, and the Ghidra tools against
+stand-in objects.
 
-On a bare interpreter the command below still runs, but it **skips** the 14 tool
-tests — including the ones that check the tools work with no decision server at
-all — and says so loudly on stderr:
+The stand-ins do not prove the Ghidra calls themselves. One test class does
+that against a real installation and is skipped unless both variables are set:
 
 ```
-python3 -m unittest discover -s mcp/tests -v
+GHIDRA_INSTALL_DIR=/path/to/ghidra RE_WORKBENCH_TEST_BINARY=/bin/ls \
+    uv run python -m unittest tests.test_tools.RealGhidra -v
 ```
 
-Set `RE_WORKBENCH_REQUIRE_SERVER_TESTS=1` to turn that skip into a failure,
-which is what CI should do. The handful of tests that talk to a real decision
-server are skipped unless `RE_WORKBENCH_DECISION_URL` is set.
+Run it after changing anything in `ghidra_session.py` or the Ghidra half of
+`server.py`, and after moving to a new Ghidra release.
+
+On an interpreter without the project's dependencies the ranking-tool tests are
+skipped with a notice on stderr; `RE_WORKBENCH_REQUIRE_SERVER_TESTS=1` turns
+that skip into a failure, which is what CI should use. Tests that talk to a
+real decision server run only when `RE_WORKBENCH_DECISION_URL` is set.
+
+Check the plugin manifests with `claude plugin validate .`. Installed copies
+are cached per `version` in `.claude-plugin/plugin.json`: bump it with every
+release, or users keep the old one.
 
 ## Scope
 
-Authorized reverse engineering only — your own binaries, CTFs, defensively
-analyzed malware, and targets you may inspect. The tools read and describe; they
-don't modify or deploy. Weaponization against third-party systems is out of
-scope.
+Authorized reverse engineering only: your own binaries, CTFs, malware analyzed
+defensively, targets you may inspect. The tools read and describe a file; the
+only things they write are carved pieces, the Ghidra project, and the names and
+comments you ask for. Weaponizing a finding against someone else's system is
+out of scope.
+
+## License
+
+MIT, as declared in the plugin manifest.

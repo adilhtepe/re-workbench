@@ -1,24 +1,25 @@
 {
   "_comment": [
-    "Optional decision-model ranking (rank_functions / rank_strings) stays OFF",
-    "while RE_WORKBENCH_DECISION_URL is empty, and every other tool works",
-    "unchanged without it. Set it to a LOOPBACK endpoint only (127.0.0.1,",
-    "localhost or ::1) - any other host is refused before a request is made, so",
-    "evidence from your binaries does not leave the machine. /v1/systemone is",
-    "appended when the URL has no path. The other three variables are optional",
-    "and shown here at their defaults: model name, per-request timeout in",
-    "seconds, and the cap on requests per call (one request per item, measured",
-    "at about 0.9 s each). Ranking is an ordering hint only - calibrate it on",
-    "your own labelled data with eval/calibrate.py before relying on it."
+    "For MCP clients OTHER than the Claude Code plugin (the plugin ships its",
+    "own .mcp.json and needs none of this). Replace the three paths with",
+    "absolute ones. GHIDRA_INSTALL_DIR needs Ghidra 12.0 or newer; JAVA_HOME a",
+    "JDK 21 (JDK 25 for Ghidra 12.2 and later) and can be dropped when java is",
+    "on PATH. Everything below the blank line is optional and shown at its",
+    "default: where analyzed Ghidra projects are kept, the JVM heap (-Xmx",
+    "value such as 4g), and the decision-model ranking, which stays off while",
+    "RE_WORKBENCH_DECISION_URL is empty and only ever accepts a loopback URL.",
+    "Remove a variable to use its default rather than leaving it empty."
   ],
   "mcpServers": {
     "re-workbench": {
       "command": "uv",
-      "args": ["run", "--directory", "/path/to/re-workbench/mcp", "re-workbench-server"],
+      "args": ["run", "--quiet", "--frozen", "--no-dev", "--directory", "/path/to/re-workbench/mcp", "re-workbench-server"],
       "env": {
-        "GHIDRA_INSTALL_DIR": "/path/to/ghidra_12.1.3_PUBLIC",
+        "GHIDRA_INSTALL_DIR": "/path/to/ghidra_12.0_PUBLIC",
         "JAVA_HOME": "/path/to/jdk-21",
 
+        "RE_WORKBENCH_PROJECTS": "/path/to/ghidra-projects",
+        "RE_WORKBENCH_JVM_HEAP": "4g",
         "RE_WORKBENCH_DECISION_URL": "",
         "RE_WORKBENCH_DECISION_MODEL": "von-1.3",
         "RE_WORKBENCH_DECISION_TIMEOUT": "60",

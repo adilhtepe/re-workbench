@@ -1,10 +1,13 @@
 {
   "name": "re-workbench",
-  "version": "0.1.0",
-  "description": "Ghidra-powered reverse engineering and firmware/IoT analysis: headless decompilation, binary triage, firmware unpacking, secret hunting, and protocol analysis for authorized security research and CTFs",
+  "version": "0.2.0",
+  "description": "Ghidra-powered reverse engineering and firmware/IoT analysis: binary triage, headless decompilation with context, call graphs, firmware scanning and carving, secret and crypto hunting — as MCP tools, skills and an autonomous agent. For authorized security research and CTFs.",
   "author": {
-    "name": "adil.tepe"
+    "name": "adilhtepe",
+    "url": "https://github.com/adilhtepe"
   },
+  "homepage": "https://github.com/adilhtepe/re-workbench",
+  "repository": "https://github.com/adilhtepe/re-workbench",
   "license": "MIT",
   "keywords": [
     "reverse-engineering",
@@ -16,16 +19,18 @@
     "decompiler",
     "mcp"
   ],
-  "skills": "./skills/",
-  "agents": "./agents/",
-  "mcpServers": {
-    "re-workbench": {
-      "command": "uv",
-      "args": ["run", "--directory", "${CLAUDE_PLUGIN_ROOT}/mcp", "re-workbench-server"],
-      "env": {
-        "GHIDRA_INSTALL_DIR": "${GHIDRA_INSTALL_DIR}",
-        "JAVA_HOME": "${JAVA_HOME}"
-      }
+  "userConfig": {
+    "ghidra_install_dir": {
+      "type": "directory",
+      "title": "Ghidra install directory",
+      "description": "Folder of a Ghidra 12.x install (the one containing ghidraRun). Leave empty to use the GHIDRA_INSTALL_DIR environment variable. Only the Ghidra-backed tools need it.",
+      "default": ""
+    },
+    "java_home": {
+      "type": "directory",
+      "title": "JDK home",
+      "description": "JDK 21 or newer for Ghidra (JDK 25 for Ghidra 12.2+). Leave empty to use JAVA_HOME or the JDK Ghidra finds itself.",
+      "default": ""
     }
   }
 }
