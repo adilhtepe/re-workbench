@@ -6,3 +6,7 @@ re-findings/
 .claude/
 mcp/.claude-flow/
 .mcp.json
+
+# simple-workflow plugin artifacts (local-only; delete entries to share via git)
+.simple-workflow/
+.simple-workflow
