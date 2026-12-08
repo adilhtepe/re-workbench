@@ -20,6 +20,7 @@ headless Ghidra, plus the skills and an agent that know how to use it.
 | | |
 | --- | --- |
 | [uv](https://docs.astral.sh/uv/) | creates the Python environment on first launch |
+| Python 3.10 – 3.13 | already installed; the plugin does not let uv download one |
 | Ghidra **12.0 or newer** | needed by the Ghidra-backed tools only |
 | JDK 21 (JDK 25 for Ghidra 12.2+) | on `PATH`, or pointed to explicitly |
 
@@ -67,7 +68,7 @@ Clone the repository and point the client at the server over stdio.
   "mcpServers": {
     "re-workbench": {
       "command": "uv",
-      "args": ["run", "--quiet", "--frozen", "--no-dev", "--directory", "/path/to/re-workbench/mcp", "re-workbench-server"],
+      "args": ["run", "--frozen", "--no-dev", "--project", "/path/to/re-workbench", "/path/to/re-workbench/mcp/src/serve.py"],
       "env": {
         "GHIDRA_INSTALL_DIR": "/path/to/ghidra_12.0_PUBLIC",
         "JAVA_HOME": "/path/to/jdk-21"
@@ -300,8 +301,7 @@ one set of template field labels with the rest.
 ## Development
 
 ```
-cd mcp
-uv run python -m unittest discover -s tests
+uv run python -m unittest discover -s mcp/tests
 ```
 
 Stdlib `unittest`, no test-only dependency. The suite covers the firmware and
@@ -314,7 +314,7 @@ that against a real installation and is skipped unless both variables are set:
 
 ```
 GHIDRA_INSTALL_DIR=/path/to/ghidra RE_WORKBENCH_TEST_BINARY=/bin/ls \
-    uv run python -m unittest tests.test_tools.RealGhidra -v
+    uv run python -m unittest discover -s mcp/tests -k RealGhidra -v
 ```
 
 Run it after changing anything in `ghidra_session.py` or the Ghidra half of
@@ -324,6 +324,10 @@ On an interpreter without the project's dependencies the ranking-tool tests are
 skipped with a notice on stderr; `RE_WORKBENCH_REQUIRE_SERVER_TESTS=1` turns
 that skip into a failure, which is what CI should use. Tests that talk to a
 real decision server run only when `RE_WORKBENCH_DECISION_URL` is set.
+
+The plugin starts the server from source with `uv run … mcp/src/serve.py`
+against the `pyproject.toml` and `uv.lock` at the repository root; there is no
+build step and nothing is installed as a package.
 
 Check the plugin manifests with `claude plugin validate .`. Installed copies
 are cached per `version` in `.claude-plugin/plugin.json`: bump it with every

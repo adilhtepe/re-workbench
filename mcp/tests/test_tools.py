@@ -7,7 +7,7 @@ spelled right for a given Ghidra release; only a run against a real install
 (set RE_WORKBENCH_TEST_BINARY and GHIDRA_INSTALL_DIR) covers that, and the
 integration test at the bottom is skipped without one.
 
-    uv run --directory mcp python -m unittest discover -s tests -v
+    uv run python -m unittest discover -s mcp/tests -v
 """
 
 from __future__ import annotations

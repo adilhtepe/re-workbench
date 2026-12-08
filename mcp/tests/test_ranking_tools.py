@@ -10,7 +10,7 @@ return the complete candidate list in deterministic order), and a quiet
 
 Run them with the project's dependencies:
 
-    uv run --directory mcp python -m unittest discover -s tests -v
+    uv run python -m unittest discover -s mcp/tests -v
 
 Set RE_WORKBENCH_REQUIRE_SERVER_TESTS=1 to turn the skip into a failure, which
 is what CI should do.
@@ -37,7 +37,7 @@ except ImportError as exc:  # pragma: no cover - depends on the interpreter
         f"re_workbench_server.server could not be imported ({_IMPORT_ERROR}); "
         "the 14 tool tests below did NOT run. Install the project's "
         "dependencies and use: "
-        "uv run --directory mcp python -m unittest discover -s tests"
+        "uv run python -m unittest discover -s mcp/tests"
     )
     if os.environ.get("RE_WORKBENCH_REQUIRE_SERVER_TESTS", "").strip():
         raise SystemExit("RE_WORKBENCH_REQUIRE_SERVER_TESTS is set: " + _REASON)

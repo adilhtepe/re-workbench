@@ -4,19 +4,21 @@
       "command": "uv",
       "args": [
         "run",
-        "--quiet",
-        "--frozen",
-        "--no-dev",
         "--directory",
-        "${CLAUDE_PLUGIN_ROOT}/mcp",
-        "re-workbench-server"
+        "${CLAUDE_PLUGIN_ROOT}",
+        "--project",
+        "${CLAUDE_PLUGIN_ROOT}",
+        "--frozen",
+        "--isolated",
+        "--no-dev",
+        "--no-build",
+        "--no-config",
+        "--no-python-downloads",
+        "${CLAUDE_PLUGIN_ROOT}/mcp/src/serve.py"
       ],
       "env": {
-        "RE_WORKBENCH_GHIDRA_DIR": "${user_config.ghidra_install_dir}",
-        "RE_WORKBENCH_JAVA_HOME": "${user_config.java_home}",
-        "GHIDRA_INSTALL_DIR": "${GHIDRA_INSTALL_DIR:-}",
-        "JAVA_HOME": "${JAVA_HOME:-}",
-        "UV_PROJECT_ENVIRONMENT": "${CLAUDE_PLUGIN_DATA}/venv"
+        "CLAUDE_PLUGIN_OPTION_GHIDRA_INSTALL_DIR": "${user_config.ghidra_install_dir}",
+        "CLAUDE_PLUGIN_OPTION_JAVA_HOME": "${user_config.java_home}"
       }
     }
   }

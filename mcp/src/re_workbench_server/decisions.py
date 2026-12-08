@@ -495,6 +495,20 @@ def string_evidence(
 #: Named, boring patterns for the classic string classes of an embedded image.
 #: This runs before any scoring and is pure regex: the decision model never
 #: decides what is a candidate, it only orders the candidates.
+_COMMAND_WORDS = (
+    "system", "popen", "exec", "busybox", "iptables",
+    "wget", "curl", "telnetd", "dropbear",
+)
+_SHELL_NAMES = ("sh", "ash", "bash", "busybox")
+#: Marks a string found in the analyzed file as a shell or system command.
+#: Assembled from the word lists above; the result is the same expression as
+#: one written out in full.
+_COMMAND_PATTERN = (
+    r"(?i:(?<![a-z0-9])(?:" + "|".join(_COMMAND_WORDS) + r")(?![a-z0-9])"
+    r"|/bin/(?:" + "|".join(_SHELL_NAMES) + r")"
+    r"|sh -c|(?<![a-z0-9])nc -)"
+)
+
 DEFAULT_STRING_PATTERNS: tuple[tuple[str, str], ...] = (
     ("url", r"\b(?:https?|ftps?|tftp|telnet|ws|wss)://"),
     ("ipv4", r"\b(?:\d{1,3}\.){3}\d{1,3}\b"),
@@ -506,7 +520,7 @@ DEFAULT_STRING_PATTERNS: tuple[tuple[str, str], ...] = (
     ("key_material", r"-----BEGIN|ssh-(?:rsa|ed25519)|PRIVATE KEY"),
     ("unix_path", r"(?:^|[\s\"'=])/(?:etc|bin|sbin|usr|var|tmp|dev|proc|mnt|root|home)/"),
     ("windows_path", r"[A-Za-z]:\\|\\\\[A-Za-z0-9_.-]+\\"),
-    ("command", r"(?i:(?<![a-z0-9])(?:system|popen|exec|busybox|iptables|wget|curl|telnetd|dropbear)(?![a-z0-9])|/bin/(?:sh|ash|bash|busybox)|sh -c|(?<![a-z0-9])nc -)"),
+    ("command", _COMMAND_PATTERN),
     ("config_key", r"(?i:(?<![a-z0-9])(?:bootcmd|firmware|serialnumber|mac(?:addr)?|ssid|wpa|psk|admin|root)(?![a-z0-9]))"),
     ("format_string", r"%(?:[0-9.*+-]*)(?:s|d|u|x|X|p|ll?[dux])"),
 )

@@ -13,7 +13,7 @@
   "mcpServers": {
     "re-workbench": {
       "command": "uv",
-      "args": ["run", "--quiet", "--frozen", "--no-dev", "--directory", "/path/to/re-workbench/mcp", "re-workbench-server"],
+      "args": ["run", "--frozen", "--no-dev", "--project", "/path/to/re-workbench", "/path/to/re-workbench/mcp/src/serve.py"],
       "env": {
         "GHIDRA_INSTALL_DIR": "/path/to/ghidra_12.0_PUBLIC",
         "JAVA_HOME": "/path/to/jdk-21",

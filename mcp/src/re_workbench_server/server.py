@@ -1973,8 +1973,8 @@ def _apply_plugin_options() -> None:
     removed rather than passed on.
     """
     for option, variable in (
-        ("RE_WORKBENCH_GHIDRA_DIR", "GHIDRA_INSTALL_DIR"),
-        ("RE_WORKBENCH_JAVA_HOME", "JAVA_HOME"),
+        ("CLAUDE_PLUGIN_OPTION_GHIDRA_INSTALL_DIR", "GHIDRA_INSTALL_DIR"),
+        ("CLAUDE_PLUGIN_OPTION_JAVA_HOME", "JAVA_HOME"),
     ):
         value = os.environ.get(option, "").strip()
         if value and not value.startswith("${"):
