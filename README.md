@@ -343,4 +343,4 @@ out of scope.
 
 ## License
 
-MIT, as declared in the plugin manifest.
+MIT — see [LICENSE](LICENSE).
