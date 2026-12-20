@@ -1,17 +1,27 @@
 # re-workbench
 
-Reverse engineering and firmware analysis for Claude: an MCP server that drives
-headless Ghidra, plus the skills and an agent that know how to use it.
+Reverse engineering and firmware analysis for Claude: two MCP servers — one
+that drives headless Ghidra, one that drives the FirmWire baseband emulator —
+plus the skills and an agent that know how to use them.
 
-- **MCP server** (`mcp/`) — 28 tools. Instant triage with lief, firmware
-  scanning and carving in pure Python, and Ghidra's decompiler through
-  PyGhidra. One JVM per session; every analyzed binary is saved to a Ghidra
-  project keyed by its SHA-256, so reopening a file takes seconds and the
-  renames, prototypes and comments you set are still there.
+- **re-workbench MCP server** (`mcp/`, `serve.py`) — 28 tools. Instant triage
+  with lief, firmware scanning and carving in pure Python, and Ghidra's
+  decompiler through PyGhidra. One JVM per session; every analyzed binary is
+  saved to a Ghidra project keyed by its SHA-256, so reopening a file takes
+  seconds and the renames, prototypes and comments you set are still there.
+- **firmwire MCP server** (`mcp/`, `serve_firmwire.py`) — 21 tools for cellular
+  baseband firmware (Samsung Shannon, MediaTek). Static, instant modem
+  inspection in pure Python (vendor, SoC, TOC sections, strings), then the
+  FirmWire emulator through its Docker images: boot an image, snapshot it,
+  triage a fuzz input, run AFL campaigns as background jobs, and read back the
+  crashes, coverage and guest logs. See [FirmWire baseband analysis](#firmwire-baseband-analysis).
 - **Skills** — `ghidra-triage` (understand a binary), `firmware-recon` (map and
-  unpack an image); both load on their own when the task calls for them.
-  `/re-workbench:re <path>` runs a whole analysis; `/re-workbench:re-loop <path>`
-  runs it as an iterative loop for large targets (needs the `ralph-loop` plugin).
+  unpack an image), and for baseband: `baseband-triage` (identify a modem
+  image), `baseband-emulation` (boot it in FirmWire), `baseband-fuzzing` (fuzz
+  a protocol handler and triage crashes). They load on their own when the task
+  calls for them. `/re-workbench:re <path>` runs a whole analysis;
+  `/re-workbench:re-loop <path>` runs it as an iterative loop for large targets
+  (needs the `ralph-loop` plugin).
 - **Agent** — `re-analyst`: give it a path and it works level by level, cheap
   tools first, and writes a report to `re-findings/`.
 
@@ -28,6 +38,11 @@ Without Ghidra the server still starts, and `triage`, `list_strings`,
 `scan_firmware`, `carve`, `find_crypto` and `hexdump` work. The Ghidra tools
 answer with what to configure.
 
+The `firmwire` server's static tools (modem inspection) need nothing beyond
+Python. Its dynamic tools (boot, fuzzing) additionally need Docker, a
+[FirmWire](https://github.com/FirmWire/FirmWire) source tree and the FirmWire
+Docker images; `firmwire_status` reports what is missing.
+
 ## Install
 
 ### Claude Code
@@ -37,14 +52,18 @@ answer with what to configure.
 /plugin install re-workbench@re-workbench
 ```
 
-On enabling the plugin you are asked for two optional settings:
+On enabling the plugin you are asked for a few optional settings, all of which
+can be left empty and changed later from `/plugin`:
 
 - **Ghidra install directory** — the folder that contains `ghidraRun`.
 - **Java home** — only if `java` is not on `PATH`.
+- **FirmWire source tree / default modem / Docker images / runner** — only for
+  the `firmwire` server's dynamic tools; its static tools need none of them.
 
-Leave them empty if `GHIDRA_INSTALL_DIR` (and `JAVA_HOME`) are already set in
-the environment Claude Code starts from; the plugin option wins when both are
-present. Change them later from `/plugin`.
+Leave the Ghidra ones empty if `GHIDRA_INSTALL_DIR` (and `JAVA_HOME`) are
+already set in the environment Claude Code starts from; the plugin option wins
+when both are present. Both MCP servers start together; a server whose
+dependencies are absent still loads and its tools report what to configure.
 
 The first launch downloads the Python dependencies (about 100 MB, mostly
 PyGhidra's JPype and lief). If the server shows as failed right after
@@ -121,6 +140,46 @@ nothing is cut off silently.
 
 `rank_functions`, `rank_strings`, `decision_status`
 
+## FirmWire baseband analysis
+
+A second MCP server, `firmwire`, analyzes cellular baseband firmware with
+[FirmWire](https://github.com/FirmWire/FirmWire). It has two tiers. The static
+tier is pure Python — instant, and it needs neither FirmWire nor Docker. The
+dynamic tier shells out to FirmWire's Docker images.
+
+**Static — identify and inspect a modem image (no Docker)**
+
+| tool | what it gives you |
+| --- | --- |
+| `inspect_modem` | vendor (Shannon/MediaTek), detected SoC and whether FirmWire supports it, architecture, and every TOC section with load address, size, CRC and entropy; handles LZ4/tar containers |
+| `detect_soc` | one-line SoC identification from the MAIN version banner |
+| `list_sections` | the firmware sections as a TSV |
+| `modem_strings` | strings from the image or one section, filtered by class or regex |
+| `read_section` | hexdump bytes of a named section |
+| `list_socs`, `list_loaders`, `list_modules` | the SoCs, loaders and injectable modkit task/fuzzer modules FirmWire supports |
+| `firmwire_status` | whether the dynamic tier is wired up, with actionable gaps |
+
+**Dynamic — emulate and fuzz (FirmWire Docker images)**
+
+| tool | what it gives you |
+| --- | --- |
+| `boot` | boot an image and report whether it loaded, initialized and reached its task loop; `snapshot_at` saves a restore point |
+| `fuzz_triage` | run one test case through a fuzzer module with coverage; detects a crash |
+| `start_fuzz`, `list_fuzz_jobs`, `fuzz_job_status`, `stop_fuzz_job` | launch and manage AFL campaigns as background jobs |
+| `replay_crash` | replay a persistent-mode crash log |
+| `list_snapshots`, `read_coverage`, `list_crashes`, `fuzzer_stats`, `read_guestlog` | read what a run left in its workspace / AFL output |
+
+The dynamic tools need `FIRMWIRE_DIR` pointed at a FirmWire source tree (the
+folder with `firmwire.py` and `modkit/`), a working Docker, and the FirmWire
+images. Pair the tree with a matching image: the default is `firmwire:latest`;
+a customized tree may import dependencies the base image lacks and need its own
+(for example `firmwire-dev:latest`), set via `firmwire_docker_image`. Run
+`firmwire_status` to check all of this; the static tools work regardless. Only
+the `firmwire` server uses these — the Ghidra server is unaffected, and you can
+enable either server on its own.
+
+For authorized baseband security research and CTFs only.
+
 ## Configuration
 
 Environment variables read by the server. In Claude Code the first two are
@@ -132,6 +191,19 @@ normally set through the plugin options instead.
 | `JAVA_HOME` | `java` on `PATH` | JDK to run Ghidra with |
 | `RE_WORKBENCH_PROJECTS` | the user cache directory, under `re-workbench/ghidra-projects` | where analyzed projects are kept |
 | `RE_WORKBENCH_JVM_HEAP` | JVM default | `-Xmx` value such as `4g`, for large binaries |
+
+The `firmwire` server reads its own variables (in Claude Code, set through its
+plugin options):
+
+| variable | default | meaning |
+| --- | --- | --- |
+| `FIRMWIRE_DIR` | — | FirmWire source tree (has `firmwire.py` + `modkit/`); needed by the dynamic tools only |
+| `FIRMWIRE_MODEM` | — | default modem image when a tool is called without a path |
+| `FIRMWIRE_RUNNER` | `docker` | `docker` (uses the images below) or `local` (runs `python3 firmwire.py` in the tree) |
+| `FIRMWIRE_DOCKER_IMAGE` | `firmwire:latest` | image providing FirmWire's deps for boot/triage |
+| `FIRMWIRE_FUZZ_IMAGE` | `firmwire-fuzz:latest` | image for AFL fuzz campaigns |
+| `FIRMWIRE_USE_SUDO` | `auto` | whether `docker` needs `sudo` (`auto` probes once) |
+| `FIRMWIRE_WORKSPACES` | `$FIRMWIRE_DIR/.mcp-workspaces` | where fuzz workspaces and job records live |
 
 Analyzed projects are never written next to the input file, so read-only
 locations are fine. A project is named after the file and the first twelve
@@ -306,8 +378,10 @@ uv run python -m unittest discover -s mcp/tests
 
 Stdlib `unittest`, no test-only dependency. The suite covers the firmware and
 triage code on synthetic files, the ranking layer against its own loopback
-stub, the MCP protocol end to end over stdio, and the Ghidra tools against
-stand-in objects.
+stub, the MCP protocol end to end over stdio, the Ghidra tools against
+stand-in objects, and the `firmwire` server's static parsing, command assembly
+and artifact readers against a synthetic Shannon image and temp directories
+(`test_firmwire.py`) — none of which needs FirmWire or Docker.
 
 The stand-ins do not prove the Ghidra calls themselves. One test class does
 that against a real installation and is skipped unless both variables are set:
@@ -325,9 +399,11 @@ skipped with a notice on stderr; `RE_WORKBENCH_REQUIRE_SERVER_TESTS=1` turns
 that skip into a failure, which is what CI should use. Tests that talk to a
 real decision server run only when `RE_WORKBENCH_DECISION_URL` is set.
 
-The plugin starts the server from source with `uv run … mcp/src/serve.py`
-against the `pyproject.toml` and `uv.lock` at the repository root; there is no
-build step and nothing is installed as a package.
+The plugin starts each server from source with `uv run … mcp/src/serve.py` and
+`… mcp/src/serve_firmwire.py` against the `pyproject.toml` and `uv.lock` at the
+repository root; there is no build step and nothing is installed as a package.
+The `firmwire` server adds no dependency — it imports only `mcp` and the
+standard library, and shells out to `docker` for the dynamic tier.
 
 Check the plugin manifests with `claude plugin validate .`. Installed copies
 are cached per `version` in `.claude-plugin/plugin.json`: bump it with every
@@ -338,8 +414,10 @@ release, or users keep the old one.
 Authorized reverse engineering only: your own binaries, CTFs, malware analyzed
 defensively, targets you may inspect. The tools read and describe a file; the
 only things they write are carved pieces, the Ghidra project, and the names and
-comments you ask for. Weaponizing a finding against someone else's system is
-out of scope.
+comments you ask for. The `firmwire` dynamic tools additionally run a baseband
+image inside the FirmWire emulator and can fuzz its protocol handlers — for
+authorized baseband security research and CTFs only. Weaponizing a finding
+against someone else's system is out of scope.
 
 ## License
 

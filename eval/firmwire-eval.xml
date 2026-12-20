@@ -1,0 +1,52 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!--
+  Evaluation for the firmwire MCP server.
+
+  The modem-image questions target the Samsung Galaxy XCover 5 (SM-G525F)
+  baseband used to develop this server: its decompressed Shannon modem.bin.
+  Point the server at it (FIRMWIRE_MODEM, or pass path=) before running.
+  The remaining questions are about FirmWire's static capabilities and need no
+  image. Every answer is verified and stable (string comparison).
+-->
+<evaluation>
+  <qa_pair>
+    <question>Using the firmwire server on the Samsung XCover 5 modem image, statically identify the Samsung Shannon SoC it detects. Give the SoC identifier exactly.</question>
+    <answer>S318AP</answer>
+  </qa_pair>
+  <qa_pair>
+    <question>Inspect the XCover 5 modem image and report the guest load address of its MAIN firmware section, in hex.</question>
+    <answer>0x40010000</answer>
+  </qa_pair>
+  <qa_pair>
+    <question>How many table-of-contents (TOC) sections does the XCover 5 Shannon modem image contain?</question>
+    <answer>5</answer>
+  </qa_pair>
+  <qa_pair>
+    <question>Among the file-backed (non-placeholder) sections of the XCover 5 modem image, which section name has the highest entropy?</question>
+    <answer>MAIN</answer>
+  </qa_pair>
+  <qa_pair>
+    <question>What is the exact size in bytes of the MAIN section of the XCover 5 modem image?</question>
+    <answer>41358764</answer>
+  </qa_pair>
+  <qa_pair>
+    <question>Read the SoC version banner token embedded in the XCover 5 modem's MAIN section (the string that begins with the SoC id). Give it exactly.</question>
+    <answer>S318AP_XCOVER5</answer>
+  </qa_pair>
+  <qa_pair>
+    <question>According to the firmwire server, how many SoCs are in FirmWire's Shannon Cortex-R (LTE) family?</question>
+    <answer>7</answer>
+  </qa_pair>
+  <qa_pair>
+    <question>What CPU architecture family does FirmWire associate with the S318AP SoC? Answer with the Cortex core designation.</question>
+    <answer>Cortex-R7</answer>
+  </qa_pair>
+  <qa_pair>
+    <question>List the fuzzer modules available in the shannon modkit of the configured FirmWire tree. How many are there?</question>
+    <answer>4</answer>
+  </qa_pair>
+  <qa_pair>
+    <question>Which four-byte ASCII magic marks a Samsung Shannon container image that the firmwire server parses statically?</question>
+    <answer>TOC</answer>
+  </qa_pair>
+</evaluation>

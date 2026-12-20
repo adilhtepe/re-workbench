@@ -20,6 +20,30 @@
         "CLAUDE_PLUGIN_OPTION_GHIDRA_INSTALL_DIR": "${user_config.ghidra_install_dir}",
         "CLAUDE_PLUGIN_OPTION_JAVA_HOME": "${user_config.java_home}"
       }
+    },
+    "firmwire": {
+      "command": "uv",
+      "args": [
+        "run",
+        "--directory",
+        "${CLAUDE_PLUGIN_ROOT}",
+        "--project",
+        "${CLAUDE_PLUGIN_ROOT}",
+        "--frozen",
+        "--isolated",
+        "--no-dev",
+        "--no-build",
+        "--no-config",
+        "--no-python-downloads",
+        "${CLAUDE_PLUGIN_ROOT}/mcp/src/serve_firmwire.py"
+      ],
+      "env": {
+        "FIRMWIRE_DIR": "${user_config.firmwire_dir}",
+        "FIRMWIRE_MODEM": "${user_config.firmwire_modem}",
+        "FIRMWIRE_DOCKER_IMAGE": "${user_config.firmwire_docker_image}",
+        "FIRMWIRE_FUZZ_IMAGE": "${user_config.firmwire_fuzz_image}",
+        "FIRMWIRE_RUNNER": "${user_config.firmwire_runner}"
+      }
     }
   }
 }

@@ -1,7 +1,7 @@
 {
   "name": "re-workbench",
-  "version": "0.2.1",
-  "description": "Ghidra-powered reverse engineering and firmware/IoT analysis: binary triage, headless decompilation with context, call graphs, firmware scanning and carving, secret and crypto hunting — as MCP tools, skills and an autonomous agent. For authorized security research and CTFs.",
+  "version": "0.3.0",
+  "description": "Ghidra-powered reverse engineering and firmware/IoT analysis plus a FirmWire baseband emulation server: binary triage, headless decompilation with context, call graphs, firmware scanning and carving, secret and crypto hunting, and Samsung Shannon / MediaTek baseband inspection, emulation and fuzzing — as MCP tools, skills and an autonomous agent. For authorized security research and CTFs.",
   "author": {
     "name": "adilhtepe",
     "url": "https://github.com/adilhtepe"
@@ -17,6 +17,11 @@
     "malware",
     "binary-analysis",
     "decompiler",
+    "baseband",
+    "firmwire",
+    "shannon",
+    "mediatek",
+    "fuzzing",
     "mcp"
   ],
   "userConfig": {
@@ -30,6 +35,36 @@
       "type": "directory",
       "title": "JDK home",
       "description": "JDK 21 or newer for Ghidra (JDK 25 for Ghidra 12.2+). Leave empty to use JAVA_HOME or the JDK Ghidra finds itself.",
+      "default": ""
+    },
+    "firmwire_dir": {
+      "type": "directory",
+      "title": "FirmWire source tree",
+      "description": "Folder of a FirmWire checkout (the one containing firmwire.py and modkit/). Required only by the firmwire server's dynamic tools (boot, fuzzing); its static inspection tools work without it. Leave empty to use the FIRMWIRE_DIR environment variable.",
+      "default": ""
+    },
+    "firmwire_modem": {
+      "type": "string",
+      "title": "Default modem image",
+      "description": "Absolute path to a baseband image to use when a firmwire tool is called without one (sets FIRMWIRE_MODEM). Optional.",
+      "default": ""
+    },
+    "firmwire_docker_image": {
+      "type": "string",
+      "title": "FirmWire boot/triage Docker image",
+      "description": "Docker image that provides FirmWire's dependencies for boot and triage. Defaults to firmwire:latest; a customized FirmWire tree may need a matching image (e.g. firmwire-dev:latest).",
+      "default": ""
+    },
+    "firmwire_fuzz_image": {
+      "type": "string",
+      "title": "FirmWire fuzzing Docker image",
+      "description": "Docker image used for AFL fuzz campaigns. Defaults to firmwire-fuzz:latest.",
+      "default": ""
+    },
+    "firmwire_runner": {
+      "type": "string",
+      "title": "FirmWire runner",
+      "description": "How dynamic tools invoke FirmWire: 'docker' (default) runs the images above; 'local' runs python3 firmwire.py directly in the source tree (which must already have FirmWire's dependencies).",
       "default": ""
     }
   }

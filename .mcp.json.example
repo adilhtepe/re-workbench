@@ -10,6 +10,16 @@
     "RE_WORKBENCH_DECISION_URL is empty and only ever accepts a loopback URL.",
     "Remove a variable to use its default rather than leaving it empty."
   ],
+  "_comment_firmwire": [
+    "The 'firmwire' server is independent of Ghidra. Its static modem-inspection",
+    "tools need nothing but Python; the dynamic tools (boot, fuzzing) shell out",
+    "to FirmWire's Docker images and need FIRMWIRE_DIR set to a FirmWire source",
+    "tree (the folder with firmwire.py and modkit/). A customized tree may need a",
+    "matching image, e.g. firmwire-dev:latest instead of the firmwire:latest",
+    "default. Set FIRMWIRE_RUNNER=local to run python3 firmwire.py directly in a",
+    "tree that already has FirmWire's dependencies. Drop a variable to use its",
+    "default. You can run only one of the two servers if you want."
+  ],
   "mcpServers": {
     "re-workbench": {
       "command": "uv",
@@ -24,6 +34,17 @@
         "RE_WORKBENCH_DECISION_MODEL": "von-1.3",
         "RE_WORKBENCH_DECISION_TIMEOUT": "60",
         "RE_WORKBENCH_DECISION_MAX_ITEMS": "150"
+      }
+    },
+    "firmwire": {
+      "command": "uv",
+      "args": ["run", "--frozen", "--no-dev", "--project", "/path/to/re-workbench", "/path/to/re-workbench/mcp/src/serve_firmwire.py"],
+      "env": {
+        "FIRMWIRE_DIR": "/path/to/FirmWire",
+        "FIRMWIRE_MODEM": "/path/to/modem.bin",
+        "FIRMWIRE_RUNNER": "docker",
+        "FIRMWIRE_DOCKER_IMAGE": "firmwire:latest",
+        "FIRMWIRE_FUZZ_IMAGE": "firmwire-fuzz:latest"
       }
     }
   }
