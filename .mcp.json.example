@@ -14,9 +14,10 @@
     "The 'firmwire' server is independent of Ghidra. Its static modem-inspection",
     "tools need nothing but Python; the dynamic tools (boot, fuzzing) shell out",
     "to FirmWire's Docker images and need FIRMWIRE_DIR set to a FirmWire source",
-    "tree (the folder with firmwire.py and modkit/). A customized tree may need a",
-    "matching image, e.g. firmwire-dev:latest instead of the firmwire:latest",
-    "default. Set FIRMWIRE_RUNNER=local to run python3 firmwire.py directly in a",
+    "tree (the folder with firmwire.py and modkit/). Pair the tree with a matching",
+    "image: the default firmwire-dev:latest suits a customized/dev tree; use",
+    "firmwire:latest for an upstream FirmWire checkout.",
+    "Set FIRMWIRE_RUNNER=local to run python3 firmwire.py directly in a",
     "tree that already has FirmWire's dependencies. Drop a variable to use its",
     "default. You can run only one of the two servers if you want."
   ],
@@ -43,7 +44,7 @@
         "FIRMWIRE_DIR": "/path/to/FirmWire",
         "FIRMWIRE_MODEM": "/path/to/modem.bin",
         "FIRMWIRE_RUNNER": "docker",
-        "FIRMWIRE_DOCKER_IMAGE": "firmwire:latest",
+        "FIRMWIRE_DOCKER_IMAGE": "firmwire-dev:latest",
         "FIRMWIRE_FUZZ_IMAGE": "firmwire-fuzz:latest"
       }
     }

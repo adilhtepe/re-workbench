@@ -150,7 +150,7 @@ class VendorAndContainer(unittest.TestCase):
 class RunnerCommand(unittest.TestCase):
     def test_config_defaults(self):
         cfg = runner.config()
-        self.assertEqual(cfg["docker_image"], "firmwire:latest")
+        self.assertEqual(cfg["docker_image"], "firmwire-dev:latest")
         self.assertEqual(cfg["fuzz_image"], "firmwire-fuzz:latest")
         self.assertEqual(cfg["runner"], "docker")
 

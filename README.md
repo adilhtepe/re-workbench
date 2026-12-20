@@ -171,9 +171,9 @@ dynamic tier shells out to FirmWire's Docker images.
 
 The dynamic tools need `FIRMWIRE_DIR` pointed at a FirmWire source tree (the
 folder with `firmwire.py` and `modkit/`), a working Docker, and the FirmWire
-images. Pair the tree with a matching image: the default is `firmwire:latest`;
-a customized tree may import dependencies the base image lacks and need its own
-(for example `firmwire-dev:latest`), set via `firmwire_docker_image`. Run
+images. Pair the tree with a matching image: the default `firmwire-dev:latest`
+suits a customized/dev tree, while an upstream FirmWire checkout wants
+`firmwire:latest` — set it via `firmwire_docker_image`. Run
 `firmwire_status` to check all of this; the static tools work regardless. Only
 the `firmwire` server uses these — the Ghidra server is unaffected, and you can
 enable either server on its own.
@@ -200,7 +200,7 @@ plugin options):
 | `FIRMWIRE_DIR` | — | FirmWire source tree (has `firmwire.py` + `modkit/`); needed by the dynamic tools only |
 | `FIRMWIRE_MODEM` | — | default modem image when a tool is called without a path |
 | `FIRMWIRE_RUNNER` | `docker` | `docker` (uses the images below) or `local` (runs `python3 firmwire.py` in the tree) |
-| `FIRMWIRE_DOCKER_IMAGE` | `firmwire:latest` | image providing FirmWire's deps for boot/triage |
+| `FIRMWIRE_DOCKER_IMAGE` | `firmwire-dev:latest` | image providing FirmWire's deps for boot/triage (`firmwire:latest` for an upstream tree) |
 | `FIRMWIRE_FUZZ_IMAGE` | `firmwire-fuzz:latest` | image for AFL fuzz campaigns |
 | `FIRMWIRE_USE_SUDO` | `auto` | whether `docker` needs `sudo` (`auto` probes once) |
 | `FIRMWIRE_WORKSPACES` | `$FIRMWIRE_DIR/.mcp-workspaces` | where fuzz workspaces and job records live |

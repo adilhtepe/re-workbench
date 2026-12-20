@@ -52,7 +52,7 @@
     "firmwire_docker_image": {
       "type": "string",
       "title": "FirmWire boot/triage Docker image",
-      "description": "Docker image that provides FirmWire's dependencies for boot and triage. Defaults to firmwire:latest; a customized FirmWire tree may need a matching image (e.g. firmwire-dev:latest).",
+      "description": "Docker image that provides FirmWire's dependencies for boot and triage. Defaults to firmwire-dev:latest (matches a customized/dev FirmWire tree); use firmwire:latest for an upstream FirmWire checkout.",
       "default": ""
     },
     "firmwire_fuzz_image": {

@@ -12,7 +12,8 @@ Configuration is all environment, resolved once in :func:`config`:
   FIRMWIRE_DIR          FirmWire source tree (has firmwire.py + modkit/). Needed
                         for every dynamic tool and for list_modules.
   FIRMWIRE_RUNNER       "docker" (default) or "local".
-  FIRMWIRE_DOCKER_IMAGE boot/triage image. Default "firmwire:latest".
+  FIRMWIRE_DOCKER_IMAGE boot/triage image. Default "firmwire-dev:latest"
+                        (set "firmwire:latest" for an upstream FirmWire tree).
   FIRMWIRE_FUZZ_IMAGE   AFL campaign image. Default "firmwire-fuzz:latest".
   FIRMWIRE_USE_SUDO     "1", "0" or "auto" (default) — whether docker needs sudo.
   FIRMWIRE_WORKSPACES   where workspaces + job records live. Default
@@ -51,7 +52,7 @@ def config() -> dict[str, Any]:
     return {
         "firmwire_dir": fw_dir,
         "runner": _env("FIRMWIRE_RUNNER", "docker"),
-        "docker_image": _env("FIRMWIRE_DOCKER_IMAGE", "firmwire:latest"),
+        "docker_image": _env("FIRMWIRE_DOCKER_IMAGE", "firmwire-dev:latest"),
         "fuzz_image": _env("FIRMWIRE_FUZZ_IMAGE", "firmwire-fuzz:latest"),
         "use_sudo": _env("FIRMWIRE_USE_SUDO", "auto"),
         "workspaces": workspaces,

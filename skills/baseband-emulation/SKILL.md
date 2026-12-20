@@ -13,10 +13,10 @@ to FirmWire's Docker images, so they need the server's dynamic tier configured.
 Run **`firmwire_status()`** once. It must report `ok: true` — meaning
 `FIRMWIRE_DIR` points at a FirmWire tree, Docker runs, and the boot/fuzz images
 exist. If it lists gaps, surface them: the usual one is `FIRMWIRE_DIR` unset,
-or a customized FirmWire tree that needs a matching image set via
-`firmwire_docker_image` (a dev tree may import dependencies the base
-`firmwire:latest` image lacks). The static `baseband-triage` tools work even
-when this is red.
+or a FirmWire tree paired with the wrong image. The default
+`firmwire_docker_image` is `firmwire-dev:latest` (for a customized/dev tree);
+an upstream FirmWire checkout wants `firmwire:latest` instead. The static
+`baseband-triage` tools work even when this is red.
 
 Know your target first (`inspect_modem`): the SoC must be one FirmWire supports.
 
