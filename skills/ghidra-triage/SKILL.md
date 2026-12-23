@@ -1,6 +1,6 @@
 ---
 name: ghidra-triage
-description: Reverse engineer an unknown compiled binary with the re-workbench tools (lief triage + headless Ghidra) — work out what it does, how a routine works, whether it is malicious, or where a specific behavior lives. Use this whenever the user hands over or points at an executable, DLL, .so, .dylib, object file, driver, or any compiled artifact and wants it understood, even if they only say "what is this file", "look at this exe", "is this safe to run", "find where it checks the license/password", "decompile this", "analyze this sample", or "what does this function do". Also use it for ELF binaries pulled out of a firmware image.
+description: Reverse engineer an unknown compiled binary with the re-workbench tools (lief triage + headless Ghidra) — work out what it does, how a routine works, whether it is malicious, or where a specific behavior lives. Use this whenever the user hands over or points at an executable, DLL, .so, .dylib, object file, driver, or any compiled artifact and wants it understood, even if they only say "what is this file", "look at this exe", "is this safe to run", "find where it checks the license/password", "decompile this", "analyze this sample", or "what does this function do". Also use it for ELF binaries pulled out of a firmware image and native libraries pulled out of a mobile app (for the APK/IPA itself use mobile-re).
 ---
 
 # Ghidra Triage

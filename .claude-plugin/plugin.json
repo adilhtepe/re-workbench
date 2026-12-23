@@ -1,7 +1,7 @@
 {
   "name": "re-workbench",
-  "version": "0.2.0",
-  "description": "Ghidra-powered reverse engineering and firmware/IoT analysis: binary triage, headless decompilation with context, call graphs, firmware scanning and carving, secret and crypto hunting — as MCP tools, skills and an autonomous agent. For authorized security research and CTFs.",
+  "version": "0.3.0",
+  "description": "Ghidra-powered reverse engineering and firmware/IoT analysis: binary triage, headless decompilation with context, call graphs, firmware scanning and carving, APK/AAB/IPA static analysis, secret and crypto hunting — as MCP tools, skills and an autonomous agent. For authorized security research and CTFs.",
   "author": {
     "name": "adilhtepe",
     "url": "https://github.com/adilhtepe"
@@ -14,6 +14,9 @@
     "ghidra",
     "firmware",
     "iot",
+    "android",
+    "apk",
+    "ios",
     "malware",
     "binary-analysis",
     "decompiler",

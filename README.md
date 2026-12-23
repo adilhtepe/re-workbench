@@ -3,13 +3,13 @@
 Reverse engineering and firmware analysis for Claude: an MCP server that drives
 headless Ghidra, plus the skills and an agent that know how to use it.
 
-- **MCP server** (`mcp/`) — 28 tools. Instant triage with lief, firmware
+- **MCP server** (`mcp/`) — 33 tools. Instant triage with lief, firmware
   scanning and carving in pure Python, and Ghidra's decompiler through
   PyGhidra. One JVM per session; every analyzed binary is saved to a Ghidra
   project keyed by its SHA-256, so reopening a file takes seconds and the
   renames, prototypes and comments you set are still there.
 - **Skills** — `ghidra-triage` (understand a binary), `firmware-recon` (map and
-  unpack an image); both load on their own when the task calls for them.
+  unpack an image), `mobile-re` (APK, AAB, IPA); they load on their own when the task calls for them.
   `/re-workbench:re <path>` runs a whole analysis; `/re-workbench:re-loop <path>`
   runs it as an iterative loop for large targets (needs the `ralph-loop` plugin).
 - **Agent** — `re-analyst`: give it a path and it works level by level, cheap
@@ -22,6 +22,8 @@ headless Ghidra, plus the skills and an agent that know how to use it.
 | [uv](https://docs.astral.sh/uv/) | creates the Python environment on first launch |
 | Ghidra **12.0 or newer** | needed by the Ghidra-backed tools only |
 | JDK 21 (JDK 25 for Ghidra 12.2+) | on `PATH`, or pointed to explicitly |
+
+Docker is optional and only used for Android apps: see [Mobile apps](#mobile-apps).
 
 Without Ghidra the server still starts, and `triage`, `list_strings`,
 `scan_firmware`, `carve`, `find_crypto` and `hexdump` work. The Ghidra tools
@@ -94,6 +96,16 @@ nothing is cut off silently.
 | `find_crypto` | algorithms identified by their constants |
 | `hexdump` | any region of a file |
 
+**Mobile apps** (APK, split APKs, AAB, IPA)
+
+| tool | what it gives you | needs Docker |
+| --- | --- | --- |
+| `mobile_triage` | kind, DEX files, native libraries, framework, packer indicators; for IPA the Info.plist, FairPlay state, entitlements | no |
+| `mobile_manifest` | permissions, exported components, deep links, risky flags, signing certificate | APK/AAB |
+| `mobile_resources` | the resource table, filtered by regex | yes |
+| `mobile_unpack` | extracted code and assets, plus jadx Java sources | to decompile |
+| `mobile_scan` | URLs, IPs, keys, tokens and certificate files, secrets masked | no |
+
 **Ghidra — reading**
 
 | tool | what it gives you |
@@ -120,6 +132,30 @@ nothing is cut off silently.
 
 `rank_functions`, `rank_strings`, `decision_status`
 
+## Mobile apps
+
+`/re-workbench:re app.apk` runs the whole flow: classify → manifest,
+permissions, exported components and signature → resources → jadx → native
+libraries in Ghidra → endpoints and secrets → report. Analysis is static only;
+nothing from the app is executed.
+
+The Android tools run in a container. Build the image once from a clone of this
+repository (or the installed plugin's directory):
+
+```
+docker pull blacktop/ghidra@sha256:206756a6efabd18a4acc9e3c424ede3efe87abc0839e8fc1cbdc070d81ed2696
+docker pull opensecurity/mobile-security-framework-mobsf@sha256:03343c048aa9991b264ecb6ebe702ef3fece00f17a080001e4371639947cc1c0
+docker build --network none -t re-workbench-mobile:1 docker/mobile
+```
+
+Contents, direct command-line use and the smoke test are in
+[docker/mobile/README.md](docker/mobile/README.md).
+
+Each container command runs with no network, a read-only root filesystem, all
+capabilities dropped, as your own user, and sees one directory: the work
+directory `<app>.extracted/mobile-<hash>/`, holding a copy of the package.
+Decompiled sources in there are not masked.
+
 ## Configuration
 
 Environment variables read by the server. In Claude Code the first two are
@@ -131,6 +167,8 @@ normally set through the plugin options instead.
 | `JAVA_HOME` | `java` on `PATH` | JDK to run Ghidra with |
 | `RE_WORKBENCH_PROJECTS` | the user cache directory, under `re-workbench/ghidra-projects` | where analyzed projects are kept |
 | `RE_WORKBENCH_JVM_HEAP` | JVM default | `-Xmx` value such as `4g`, for large binaries |
+| `RE_WORKBENCH_MOBILE_IMAGE` | `re-workbench-mobile:1` | mobile toolbox image; it is never pulled automatically |
+| `RE_WORKBENCH_MOBILE_MEMORY` | `6g` | memory limit of one toolbox container |
 
 Analyzed projects are never written next to the input file, so read-only
 locations are fine. A project is named after the file and the first twelve
@@ -333,7 +371,7 @@ release, or users keep the old one.
 
 Authorized reverse engineering only: your own binaries, CTFs, malware analyzed
 defensively, targets you may inspect. The tools read and describe a file; the
-only things they write are carved pieces, the Ghidra project, and the names and
+only things they write are carved pieces, the mobile work directory, the Ghidra project, and the names and
 comments you ask for. Weaponizing a finding against someone else's system is
 out of scope.
 

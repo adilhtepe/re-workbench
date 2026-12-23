@@ -8,7 +8,7 @@
     {
       "name": "re-workbench",
       "source": "./",
-      "description": "Binary triage, headless Ghidra decompilation, firmware/IoT recon and autonomous RE — MCP tools, skills and an agent",
+      "description": "Binary triage, headless Ghidra decompilation, firmware/IoT recon, mobile app RE and autonomous RE — MCP tools, skills and an agent",
       "category": "security"
     }
   ]
