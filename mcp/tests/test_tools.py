@@ -546,7 +546,8 @@ class Protocol(unittest.TestCase):
             self.assertEqual(t.inputSchema.get("type"), "object")
         writers = {t.name for t in tools if not t.annotations.readOnlyHint}
         self.assertEqual(writers, {"carve", "analyze", "rename_function", "rename_variable",
-                                   "set_prototype", "set_label", "set_comment", "close_program"})
+                                   "set_prototype", "set_label", "set_comment", "close_program",
+                                   "mobile_manifest", "mobile_resources", "mobile_unpack"})
         self.assertLessEqual(len(server.INSTRUCTIONS), 4096)
 
     def test_tool_bodies_run_off_the_event_loop(self):

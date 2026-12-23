@@ -38,7 +38,7 @@ import anyio
 from mcp.server.fastmcp import FastMCP
 from mcp.types import ToolAnnotations
 
-from . import __version__, decisions, firmware, ghidra_session
+from . import __version__, decisions, firmware, ghidra_session, mobile
 
 INSTRUCTIONS = """\
 Reverse-engineering workbench: binary triage, firmware unpacking, Ghidra \
@@ -46,7 +46,8 @@ decompilation. Work cheapest-first; every step narrows the next.
 
 1. triage(path) — instant: format, arch, hardening, hashes, imports grouped by \
 capability. If it is not an executable: scan_firmware(path), then carve(path, \
-offset) on the hits.
+offset) on the hits. For an APK, AAB or IPA: mobile_triage(path), then \
+mobile_manifest, mobile_unpack, mobile_scan; analyze() the native libraries.
 2. list_strings(path, kind="interesting") or pattern=<regex> — never dump all \
 strings. find_crypto(path) names the algorithms linked in.
 3. analyze(path) — boots Ghidra and auto-analyzes (first time: 10 s to minutes; \
@@ -64,7 +65,8 @@ Conventions: `path` is an absolute path to the file. Addresses are hex \
 (0x401000 or 00401000); a function argument takes a name or an address. \
 Listings are tab-separated with a first line that reports the total and the \
 next offset. Tier-1 tools (triage, list_strings, scan_firmware, carve, \
-find_crypto, hexdump) need no Ghidra.\
+find_crypto, hexdump) need no Ghidra. mobile_manifest, mobile_resources and \
+mobile_unpack(decompile=True) need the Docker image from docker/mobile.\
 """
 
 mcp = FastMCP("re-workbench", instructions=INSTRUCTIONS)
@@ -338,6 +340,11 @@ def triage(path: str, all_imports: bool = False) -> str:
     p = _existing(path)
     size = Path(p).stat().st_size
     out: dict[str, Any] = {"path": p, "size": size, **_file_hashes(p)}
+    kind = mobile.classify(p)
+    if kind:
+        out["format"] = kind
+        out["hint"] = "Mobile app package: use mobile_triage(path)."
+        return _j(out)
     b = lief.parse(p)
     if b is None:
         out["format"] = "unknown/raw"
@@ -415,6 +422,75 @@ def triage(path: str, all_imports: bool = False) -> str:
             "the unpacking stub, not the payload. Unpack before decompiling."
         )
     return _j(out)
+
+
+# --------------------------------------------------------------------------
+# Mobile apps (APK / AAB / IPA)
+# --------------------------------------------------------------------------
+
+
+@tool("Triage a mobile app package")
+def mobile_triage(path: str) -> str:
+    """First step for an APK, AAB, split-APK bundle, IPA or DEX file, without
+    Docker: kind (decided by content), hashes, DEX files, native libraries per
+    ABI, app framework (Flutter, React Native, Unity, Xamarin, Cordova), packer
+    indicators, key/certificate files. For an IPA also bundle id, URL schemes,
+    permission strings, App Transport Security, FairPlay encryption and the
+    provisioning profile's entitlements."""
+    return _j(mobile.triage(_existing(path)))
+
+
+@tool("Read an app's manifest and signature", read_only=False)
+def mobile_manifest(path: str) -> str:
+    """APK/AAB: package, SDK levels, permissions, exported components (with the
+    permission guarding each), deep links, debuggable / backup / cleartext
+    flags, meta-data (secrets masked) and the signing certificate. IPA: the
+    Info.plist and entitlement summary. APK/AAB need the Docker toolbox; the
+    decoded files (manifest, res/xml) are left under decoded_dir to read."""
+    return _j(mobile.manifest(_existing(path)))
+
+
+@tool("Search app resources", read_only=False)
+def mobile_resources(path: str, pattern: str = "", offset: int = 0, limit: int = 200) -> str:
+    """Resource table of an APK/AAB (`aapt2 dump`) as `name value` rows, secrets
+    masked. `pattern` is a regex over name or value (e.g. "(?i)url|key|host").
+    Needs the Docker toolbox."""
+    rows = mobile.resources(_existing(path), pattern)
+    limit = max(1, min(int(limit), 2000))
+    page = rows[max(0, offset) : max(0, offset) + limit]
+    return _table(
+        _page(len(rows), max(0, offset), len(page), "resource values"),
+        ["name", "value"], [(n, _clip(v, 240)) for n, v in page],
+    )
+
+
+@tool("Unpack and decompile an app", read_only=False)
+def mobile_unpack(path: str, decompile: bool = True, timeout: int = 900) -> str:
+    """Extract code, assets and config from an APK/AAB/IPA/split bundle into
+    `<file>.extracted/mobile-<hash>/` and, for APK/AAB/DEX, decompile to Java
+    with jadx (Docker toolbox; a large app takes minutes, result is reused).
+    Returns the directories and native library paths: read the Java with your
+    file tools, pass each .so or Mach-O to triage / analyze."""
+    return _j(mobile.unpack(_existing(path), decompile=decompile, timeout=max(30, int(timeout))))
+
+
+@tool("Scan an app for endpoints and secrets")
+def mobile_scan(path: str, kind: str = "", offset: int = 0, limit: int = 150) -> str:
+    """URLs, IP addresses, API keys, tokens, private keys and certificate files
+    anywhere in the package, plus the jadx sources once mobile_unpack has run
+    (run it first for file:line locations). Secret values are masked. `kind`
+    filters by type (url, url-cleartext, ipv4, assigned-secret, private-key,
+    aws-access-key, google-api-key, jwt, key-or-cert-file, ...). No Docker."""
+    items = mobile.scan(_existing(path))
+    if kind:
+        items = [i for i in items if i["type"] == kind]
+    limit = max(1, min(int(limit), 2000))
+    page = items[max(0, offset) : max(0, offset) + limit]
+    return _table(
+        _page(len(items), max(0, offset), len(page), "findings"),
+        ["type", "value", "hits", "first_seen"],
+        [(i["type"], _clip(i["value"], 200), i["hits"], _clip(i["where"], 160)) for i in page],
+    )
 
 
 @tool("List strings in a file")
